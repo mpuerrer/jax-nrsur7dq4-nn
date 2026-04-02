@@ -289,7 +289,9 @@ class NRSur7dq4NNModel(eqx.Module):
         )  # (21, T) complex64
 
         # 8. Spin-weighted spherical harmonics and strain projection
-        ylm = ylm_vector(self.mode_list, inclination, phi_ref)  # (21,) complex64
+        # gwsurrogate / LAL convention: azimuthal angle is pi/2 - phi_ref,
+        # not phi_ref directly (see gwsurrogate surrogate.py line ~2090).
+        ylm = ylm_vector(self.mode_list, inclination, jnp.pi / 2 - phi_ref)  # (21,) complex64
         h_plus_nat, h_cross_nat = assemble_strain(h_inertial, ylm)  # (T,) float32
 
         # 9. Interpolate to requested time array
