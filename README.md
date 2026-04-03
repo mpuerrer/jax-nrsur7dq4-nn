@@ -48,6 +48,32 @@ hp_batch, hc_batch = eqx.filter_jit(eqx.filter_vmap(model, in_axes=(None, 0)))(
 )
 ```
 
+## Spins at a reference frequency
+
+By default the spin parameters are defined at the start of the waveform.
+To specify spins at a reference GW frequency (as is standard in parameter
+estimation), use the reference-frequency solver:
+
+```python
+from jax_nrsur7dq4_nn import find_input_spins_at_fref_Hz
+
+params, info = find_input_spins_at_fref_Hz(
+    model,
+    q=2.0,
+    chiA_at_ref=[0.4, 0.1, 0.3],
+    chiB_at_ref=[0.0, 0.0, 0.2],
+    f_ref_Hz=20.0,         # reference GW frequency in Hz
+    M_total_Msun=60.0,     # total mass in solar masses
+)
+hp, hc = model(times, params)
+```
+
+This solves for the model input spins such that the predicted spin
+trajectories match the requested values at `f_ref`. Uses Newton's
+method with JAX-computed Jacobians; typically converges in a few
+iterations. Also available: `find_input_spins_at_fref` (geometric
+units) and `find_input_spins_at_tref` (reference time).
+
 ## Parameter space
 
 | Parameter | Range |

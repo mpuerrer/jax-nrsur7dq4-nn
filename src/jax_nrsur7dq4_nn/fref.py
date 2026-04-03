@@ -1,0 +1,455 @@
+"""
+Reference-frequency and reference-time spin solver.
+
+Given desired spin vectors at a user-chosen GW reference frequency (or time),
+find the model input parameters that produce those spins at the reference
+point.  Uses Newton's method with JAX-computed Jacobians.
+
+Public API
+----------
+find_input_spins_at_fref
+    Spins specified at a GW frequency in geometric units (1/M).
+find_input_spins_at_fref_Hz
+    Convenience wrapper with f_ref in Hz and total mass in solar masses.
+find_input_spins_at_tref
+    Spins specified at a time in units of M.
+"""
+
+from __future__ import annotations
+
+import warnings
+from typing import TYPE_CHECKING
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jaxtyping import Array
+
+from jax_nrsur7dq4_nn.spline import _build_spline_coeffs, _eval_spline
+
+if TYPE_CHECKING:
+    from jax_nrsur7dq4_nn.model import NRSur7dq4NNModel
+
+
+# ── Constants ────────────────────────────────────────────────────────────
+
+MTSUN_SI: float = 4.925491025543576e-06
+"""G * M_sun / c^3 in seconds — converts solar masses to geometric time."""
+
+
+# ── Internal helpers ─────────────────────────────────────────────────────
+
+_OMEGA_SAFETY_FRACTION: float = 0.8
+"""Fraction of the peak orbital frequency used as the safe upper bound.
+
+The NN-predicted omega(t) can oscillate near and after merger.  We cap the
+usable inspiral range at this fraction of the global peak to stay well
+within the smooth, monotonic inspiral regime.
+"""
+
+
+def _safe_inspiral_range(omega: Array) -> tuple[int, float]:
+    """Return the end index and max safe omega for spline inversion.
+
+    Strategy:
+      1. Find the global peak of omega (the merger/ringdown peak).
+      2. Compute ``omega_max_safe = _OMEGA_SAFETY_FRACTION * omega_peak``.
+      3. Walk forward from the start to find the last index where
+         ``omega <= omega_max_safe``.  This avoids late-inspiral
+         oscillations that break the monotonic-inversion assumption.
+
+    Returns
+    -------
+    n_safe : int
+        One past the last usable index (i.e. ``omega[:n_safe]`` is the
+        usable portion).
+    omega_max_safe : float
+        The safe upper bound on omega_ref.
+    """
+    omega_np = np.asarray(omega)
+    omega_peak = float(omega_np.max())
+    omega_max_safe = _OMEGA_SAFETY_FRACTION * omega_peak
+
+    # Last index where omega is still below the safe cap
+    below = np.where(omega_np <= omega_max_safe)[0]
+    idx_last = int(below[-1]) if len(below) > 0 else 0
+    n_safe = idx_last + 1  # exclusive end
+
+    return n_safe, omega_max_safe
+
+
+def _omega_to_tref(
+    t_native: Array,
+    omega: Array,
+    omega_ref: float,
+    n_safe: int | None = None,
+) -> Array:
+    """Invert omega(t) to find t at a given omega_ref.
+
+    Uses cubic spline interpolation of the inverse function t(omega)
+    over the safe inspiral portion (up to ``_OMEGA_SAFETY_FRACTION``
+    of the peak frequency).
+
+    Parameters
+    ----------
+    n_safe : int, optional
+        Precomputed end index from :func:`_safe_inspiral_range`.  If
+        *None*, it is computed from *omega* (requires concrete values,
+        not JAX tracers).
+
+    Returns a scalar JAX array (differentiable w.r.t. omega values).
+    """
+    if n_safe is None:
+        n_safe, _ = _safe_inspiral_range(omega)
+    omega_insp = omega[:n_safe]
+    t_insp = t_native[:n_safe].astype(jnp.float64)
+    omega_insp_f64 = omega_insp.astype(jnp.float64)
+
+    # Build spline of the *inverse* function: t(omega)
+    coeffs = _build_spline_coeffs(omega_insp_f64, t_insp)
+    t_ref = _eval_spline(
+        jnp.atleast_1d(jnp.float64(omega_ref)),
+        omega_insp_f64, t_insp, coeffs,
+    )
+    return t_ref[0]
+
+
+def _spins_at_time(
+    t_native: Array,
+    chiA: Array,
+    chiB: Array,
+    t_ref: Array,
+) -> tuple[Array, Array]:
+    """Interpolate spin trajectories at a single time point.
+
+    Parameters
+    ----------
+    t_native : (T,) float64
+    chiA     : (3, T) float32
+    chiB     : (3, T) float32
+    t_ref    : scalar float64
+
+    Returns
+    -------
+    chiA_ref, chiB_ref : (3,) float32 each.
+    """
+    t_q = jnp.atleast_1d(t_ref.astype(jnp.float64))
+    t_nat = t_native.astype(jnp.float64)
+
+    def _interp_component(y):
+        y64 = y.astype(jnp.float64)
+        c = _build_spline_coeffs(t_nat, y64)
+        return _eval_spline(t_q, t_nat, y64, c)[0].astype(jnp.float32)
+
+    chiA_ref = jax.vmap(_interp_component)(chiA)  # (3,)
+    chiB_ref = jax.vmap(_interp_component)(chiB)  # (3,)
+    return chiA_ref, chiB_ref
+
+
+def _validate_inputs(q: float, chiA: Array, chiB: Array) -> None:
+    """Check parameter bounds."""
+    if q < 1.0 or q > 4.0:
+        raise ValueError(f"Mass ratio q={q} out of range [1, 4].")
+    chiA_np = np.asarray(chiA)
+    chiB_np = np.asarray(chiB)
+    for name, chi in [("chiA", chiA_np), ("chiB", chiB_np)]:
+        if np.any(np.abs(chi) > 0.8):
+            raise ValueError(
+                f"|{name}| components must be <= 0.8, got {chi}."
+            )
+
+
+def _validate_omega_ref(omega_ref: float, omega: Array) -> None:
+    """Check that omega_ref is within the safe inspiral range."""
+    _, omega_max_safe = _safe_inspiral_range(omega)
+    omega_min = float(omega[0])
+    omega_peak = float(np.asarray(omega).max())
+    f_gw_max = omega_max_safe / np.pi
+    if omega_ref < omega_min:
+        raise ValueError(
+            f"omega_ref={omega_ref:.6f} is below the model's minimum "
+            f"orbital frequency {omega_min:.6f} (1/M). "
+            f"Try a higher reference frequency."
+        )
+    if omega_ref > omega_max_safe:
+        raise ValueError(
+            f"omega_ref={omega_ref:.6f} exceeds the safe inspiral cutoff "
+            f"{omega_max_safe:.6f} (1/M) "
+            f"({100*_OMEGA_SAFETY_FRACTION:.0f}% of peak omega "
+            f"{omega_peak:.4f}). "
+            f"Maximum safe GW frequency: f_GW = {f_gw_max:.6f} (1/M). "
+            f"Try a lower reference frequency."
+        )
+
+
+def _validate_tref(t_ref: float, t_native: Array) -> None:
+    """Check that t_ref is within the native grid range."""
+    t_min = float(t_native[0])
+    t_max = float(t_native[-1])
+    if t_ref < t_min or t_ref > t_max:
+        raise ValueError(
+            f"t_ref={t_ref:.1f} is outside the model's time range "
+            f"[{t_min:.1f}, {t_max:.1f}] (M)."
+        )
+
+
+# ── Newton solver core ───────────────────────────────────────────────────
+
+def _solve_newton(
+    residual_fn,
+    chi_init: Array,
+    max_iter: int,
+    tol: float,
+    verbose: bool,
+) -> tuple[Array, dict]:
+    """Run Newton's method on a 6-d residual function.
+
+    Parameters
+    ----------
+    residual_fn : callable (6,) -> (6,) — the residual to zero out.
+    chi_init    : (6,) initial guess.
+    max_iter    : maximum iterations.
+    tol         : convergence tolerance on ||residual||.
+    verbose     : print iteration info.
+
+    Returns
+    -------
+    chi_solution : (6,) array.
+    info         : dict with convergence diagnostics.
+    """
+    jac_fn = jax.jacobian(residual_fn)
+
+    chi = chi_init.astype(jnp.float64)
+    converged = False
+    residual_norm = float("inf")
+
+    for i in range(max_iter):
+        r = residual_fn(chi).astype(jnp.float64)
+        residual_norm = float(jnp.linalg.norm(r))
+
+        if verbose:
+            print(f"  Newton iter {i}: ||residual|| = {residual_norm:.3e}")
+
+        if residual_norm < tol:
+            converged = True
+            break
+
+        J = jac_fn(chi).astype(jnp.float64)  # (6, 6)
+        try:
+            delta = jnp.linalg.solve(J, r)
+        except Exception:
+            warnings.warn(
+                "Jacobian is singular at Newton iteration "
+                f"{i}. Returning current best estimate.",
+                stacklevel=3,
+            )
+            break
+
+        chi = chi - delta
+
+    if not converged and residual_norm >= tol:
+        warnings.warn(
+            f"Newton solver did not converge after {max_iter} iterations "
+            f"(||residual|| = {residual_norm:.3e}, tol = {tol:.1e}).",
+            stacklevel=3,
+        )
+
+    info = {
+        "converged": converged,
+        "n_iter": i + 1 if not converged else i,
+        "residual_norm": residual_norm,
+    }
+    return chi.astype(jnp.float32), info
+
+
+# ── Public API ───────────────────────────────────────────────────────────
+
+def find_input_spins_at_tref(
+    model: "NRSur7dq4NNModel",
+    q: float,
+    chiA_at_ref: Array,
+    chiB_at_ref: Array,
+    t_ref: float,
+    *,
+    max_iter: int = 20,
+    tol: float = 1e-6,
+    verbose: bool = False,
+) -> tuple[Array, dict]:
+    """Find model input parameters for spins specified at a reference time.
+
+    Parameters
+    ----------
+    model       : loaded NRSur7dq4NNModel.
+    q           : mass ratio m1/m2, in [1, 4].
+    chiA_at_ref : (3,) spin components of body A at t_ref.
+    chiB_at_ref : (3,) spin components of body B at t_ref.
+    t_ref       : reference time in units of M (must be within model range).
+    max_iter    : maximum Newton iterations (default 20).
+    tol         : convergence tolerance on ||residual|| (default 1e-8).
+    verbose     : print iteration diagnostics.
+
+    Returns
+    -------
+    params : (7,) array [q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz]
+        Model input parameters.  Pass directly to ``model(t_out, params)``.
+    info : dict
+        ``converged`` (bool), ``n_iter`` (int), ``residual_norm`` (float),
+        ``t_ref`` (float).
+    """
+    chiA_at_ref = jnp.asarray(chiA_at_ref, dtype=jnp.float32)
+    chiB_at_ref = jnp.asarray(chiB_at_ref, dtype=jnp.float32)
+    chi_target = jnp.concatenate([chiA_at_ref, chiB_at_ref])  # (6,)
+
+    _validate_inputs(q, chiA_at_ref, chiB_at_ref)
+
+    # Quick check: get dynamics with the initial guess to validate t_ref
+    q_arr = jnp.float32(q)
+    init_params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_target])
+    dyn0 = model.get_dynamics(init_params)
+    _validate_tref(t_ref, dyn0["t_native"])
+
+    t_ref_arr = jnp.float64(t_ref)
+
+    def residual_fn(chi_6):
+        params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_6.astype(jnp.float32)])
+        dyn = model.get_dynamics(params)
+        chiA_ref, chiB_ref = _spins_at_time(
+            dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref_arr,
+        )
+        return jnp.concatenate([chiA_ref, chiB_ref]) - chi_target
+
+    chi_init = chi_target.astype(jnp.float64)
+    chi_sol, info = _solve_newton(residual_fn, chi_init, max_iter, tol, verbose)
+
+    info["t_ref"] = t_ref
+    params_out = jnp.concatenate([jnp.atleast_1d(q_arr), chi_sol])
+    return params_out, info
+
+
+def find_input_spins_at_fref(
+    model: "NRSur7dq4NNModel",
+    q: float,
+    chiA_at_ref: Array,
+    chiB_at_ref: Array,
+    f_ref: float,
+    *,
+    max_iter: int = 20,
+    tol: float = 1e-6,
+    verbose: bool = False,
+) -> tuple[Array, dict]:
+    """Find model input parameters for spins specified at a GW reference frequency.
+
+    Parameters
+    ----------
+    model       : loaded NRSur7dq4NNModel.
+    q           : mass ratio m1/m2, in [1, 4].
+    chiA_at_ref : (3,) spin components of body A at f_ref.
+    chiB_at_ref : (3,) spin components of body B at f_ref.
+    f_ref       : reference GW frequency in geometric units (1/M).
+        Related to the orbital angular frequency by ``omega_ref = pi * f_ref``.
+        To convert from Hz, use :func:`find_input_spins_at_fref_Hz`.
+    max_iter    : maximum Newton iterations (default 20).
+    tol         : convergence tolerance on ||residual|| (default 1e-8).
+    verbose     : print iteration diagnostics.
+
+    Returns
+    -------
+    params : (7,) array [q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz]
+        Model input parameters.  Pass directly to ``model(t_out, params)``.
+    info : dict
+        ``converged`` (bool), ``n_iter`` (int), ``residual_norm`` (float),
+        ``t_ref`` (float), ``omega_ref`` (float).
+    """
+    chiA_at_ref = jnp.asarray(chiA_at_ref, dtype=jnp.float32)
+    chiB_at_ref = jnp.asarray(chiB_at_ref, dtype=jnp.float32)
+    chi_target = jnp.concatenate([chiA_at_ref, chiB_at_ref])  # (6,)
+
+    _validate_inputs(q, chiA_at_ref, chiB_at_ref)
+
+    omega_ref = jnp.pi * f_ref
+
+    # Validate omega_ref against initial-guess dynamics
+    q_arr = jnp.float32(q)
+    init_params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_target])
+    dyn0 = model.get_dynamics(init_params)
+    _validate_omega_ref(float(omega_ref), dyn0["omega"])
+
+    # Precompute inspiral cutoff index from concrete omega values.
+    # This is a structural constant — it must not be recomputed inside
+    # the traced residual function (JAX tracers are not convertible to
+    # NumPy arrays).
+    n_safe, _ = _safe_inspiral_range(dyn0["omega"])
+
+    # Warn if close to merger
+    t_ref_init = _omega_to_tref(dyn0["t_native"], dyn0["omega"], omega_ref,
+                                n_safe=n_safe)
+    if float(t_ref_init) > -50.0:
+        warnings.warn(
+            f"Reference frequency corresponds to t_ref/M = {float(t_ref_init):.1f}, "
+            "which is close to merger. Results may be less accurate.",
+            stacklevel=2,
+        )
+
+    def residual_fn(chi_6):
+        params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_6.astype(jnp.float32)])
+        dyn = model.get_dynamics(params)
+        t_ref = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref,
+                               n_safe=n_safe)
+        chiA_ref, chiB_ref = _spins_at_time(
+            dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref,
+        )
+        return jnp.concatenate([chiA_ref, chiB_ref]) - chi_target
+
+    chi_init = chi_target.astype(jnp.float64)
+    chi_sol, info = _solve_newton(residual_fn, chi_init, max_iter, tol, verbose)
+
+    # Compute final t_ref for the solution
+    final_params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_sol])
+    dyn_final = model.get_dynamics(final_params)
+    t_ref_final = _omega_to_tref(dyn_final["t_native"], dyn_final["omega"],
+                                 omega_ref, n_safe=n_safe)
+
+    info["t_ref"] = float(t_ref_final)
+    info["omega_ref"] = float(omega_ref)
+    params_out = jnp.concatenate([jnp.atleast_1d(q_arr), chi_sol])
+    return params_out, info
+
+
+def find_input_spins_at_fref_Hz(
+    model: "NRSur7dq4NNModel",
+    q: float,
+    chiA_at_ref: Array,
+    chiB_at_ref: Array,
+    f_ref_Hz: float,
+    M_total_Msun: float,
+    **kwargs,
+) -> tuple[Array, dict]:
+    """Find model input parameters for spins at a reference frequency in Hz.
+
+    Convenience wrapper around :func:`find_input_spins_at_fref` that converts
+    from physical units.
+
+    Parameters
+    ----------
+    model        : loaded NRSur7dq4NNModel.
+    q            : mass ratio m1/m2, in [1, 4].
+    chiA_at_ref  : (3,) spin components of body A at f_ref.
+    chiB_at_ref  : (3,) spin components of body B at f_ref.
+    f_ref_Hz     : reference GW frequency in Hz.
+    M_total_Msun : total mass in solar masses.
+    **kwargs     : passed to :func:`find_input_spins_at_fref` (max_iter, tol,
+                   verbose).
+
+    Returns
+    -------
+    params : (7,) array — model input parameters.
+    info   : dict — convergence diagnostics. Includes ``f_ref_Hz``.
+    """
+    # f_geo = f_Hz * (G * M_total / c^3)  in units of 1/M
+    f_ref_geom = f_ref_Hz * (M_total_Msun * MTSUN_SI)
+    params, info = find_input_spins_at_fref(
+        model, q, chiA_at_ref, chiB_at_ref, f_ref_geom, **kwargs,
+    )
+    info["f_ref_Hz"] = f_ref_Hz
+    info["M_total_Msun"] = M_total_Msun
+    return params, info

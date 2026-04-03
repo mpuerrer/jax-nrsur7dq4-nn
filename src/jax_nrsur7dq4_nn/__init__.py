@@ -15,7 +15,17 @@ Example
 ...               jnp.array([1.5, 0.1, 0., 0.3, -0.1, 0., 0.2]))
 """
 
+from jax_nrsur7dq4_nn.fref import (
+    find_input_spins_at_fref,
+    find_input_spins_at_fref_Hz,
+    find_input_spins_at_tref,
+)
 from jax_nrsur7dq4_nn.model import NRSur7dq4NNModel
 
-__all__ = ["NRSur7dq4NNModel"]
+__all__ = [
+    "NRSur7dq4NNModel",
+    "find_input_spins_at_fref",
+    "find_input_spins_at_fref_Hz",
+    "find_input_spins_at_tref",
+]
 __version__ = "0.1.0"

@@ -200,6 +200,85 @@ class NRSur7dq4NNModel(eqx.Module):
             for (l, m) in CANONICAL_MODES
         ]
 
+    # ── Dynamics (intermediate quantities) ────────────────────────────────
+
+    def get_dynamics(
+        self,
+        params: Float[Array, "7"],
+    ) -> dict[str, Array]:
+        """Compute spin trajectories and orbital frequency on the native grid.
+
+        This is the "intrinsic dynamics" part of the forward pass (steps 1–5),
+        stopping before the expensive mode / Wigner-D / strain computation.
+        Useful for inspecting the predicted spin evolution and for the
+        reference-frequency solver in :mod:`jax_nrsur7dq4_nn.fref`.
+
+        Parameters
+        ----------
+        params : (7,) physical parameters [q, chiAx, chiAy, chiAz,
+                 chiBx, chiBy, chiBz].
+
+        Returns
+        -------
+        dict with keys:
+
+        ``t_native``
+            (T,) float64 — native time grid in units of M.
+        ``chiA``
+            (3, T) float32 — spin trajectory of body A.
+        ``chiB``
+            (3, T) float32 — spin trajectory of body B.
+        ``omega``
+            (T,) float32 — orbital angular frequency in units of 1/M.
+        ``orbphase``
+            (T,) float32 — integrated orbital phase.
+        """
+        # 1. Normalise parameters to [-1, 1]
+        params64 = params.astype(jnp.float64)
+        params_norm = (
+            2.0 * (params64 - self.param_min) / (self.param_max - self.param_min) - 1.0
+        ).astype(jnp.float32)
+
+        # 2. chiA and chiB
+        chiA_out = piece_mlp_forward(
+            params_norm,
+            self.chiA.weights, self.chiA.biases,
+            self.chiA.output_mean, self.chiA.output_std,
+            self.chiA.n_channels, self.chiA.n_time,
+        )
+        chiB_out = piece_mlp_forward(
+            params_norm,
+            self.chiB.weights, self.chiB.biases,
+            self.chiB.output_mean, self.chiB.output_std,
+            self.chiB.n_channels, self.chiB.n_time,
+        )
+        spin_traj = jnp.concatenate([chiA_out, chiB_out], axis=0)
+
+        # 3. Omega (TCMLP, spin-conditioned)
+        omega_out = tcmlp_forward(
+            params_norm,
+            spin_traj if self.omega.spin_conditioned else None,
+            self.omega.weights, self.omega.biases,
+            self.omega.pe_cache,
+            self.omega.output_mean, self.omega.output_std,
+            self.omega.n_channels, self.omega.n_time,
+            self.omega.n_residual_blocks, self.omega.n_leftover_layers,
+        )
+        omega = omega_out[0]
+
+        # 4. Integrate omega → orbital phase
+        orbphase = (
+            omega.astype(jnp.float64) @ self.phase_matrix.T
+        ).astype(jnp.float32)
+
+        return {
+            "t_native": self.t_native,
+            "chiA": chiA_out,
+            "chiB": chiB_out,
+            "omega": omega,
+            "orbphase": orbphase,
+        }
+
     # ── Forward pass ──────────────────────────────────────────────────────
 
     def __call__(
