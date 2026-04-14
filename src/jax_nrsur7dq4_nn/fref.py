@@ -28,7 +28,7 @@ from jaxtyping import Array
 from jax_nrsur7dq4_nn.spline import _build_spline_coeffs, _eval_spline
 
 if TYPE_CHECKING:
-    from jax_nrsur7dq4_nn.model import NRSur7dq4NNModel
+    from jax_nrsur7dq4_nn.model import NRSur7dq4NNModelGeometric
 
 
 # ── Constants ────────────────────────────────────────────────────────────
@@ -265,7 +265,7 @@ def _solve_newton(
 # ── Public API ───────────────────────────────────────────────────────────
 
 def find_input_spins_at_tref(
-    model: "NRSur7dq4NNModel",
+    model: "NRSur7dq4NNModelGeometric",
     q: float,
     chiA_at_ref: Array,
     chiB_at_ref: Array,
@@ -279,7 +279,7 @@ def find_input_spins_at_tref(
 
     Parameters
     ----------
-    model       : loaded NRSur7dq4NNModel.
+    model       : loaded NRSur7dq4NNModel (geometric or physical).
     q           : mass ratio m1/m2, in [1, 4].
     chiA_at_ref : (3,) spin components of body A at t_ref.
     chiB_at_ref : (3,) spin components of body B at t_ref.
@@ -327,7 +327,7 @@ def find_input_spins_at_tref(
 
 
 def find_input_spins_at_fref(
-    model: "NRSur7dq4NNModel",
+    model: "NRSur7dq4NNModelGeometric",
     q: float,
     chiA_at_ref: Array,
     chiB_at_ref: Array,
@@ -341,7 +341,7 @@ def find_input_spins_at_fref(
 
     Parameters
     ----------
-    model       : loaded NRSur7dq4NNModel.
+    model       : loaded NRSur7dq4NNModel (geometric or physical).
     q           : mass ratio m1/m2, in [1, 4].
     chiA_at_ref : (3,) spin components of body A at f_ref.
     chiB_at_ref : (3,) spin components of body B at f_ref.
@@ -416,7 +416,7 @@ def find_input_spins_at_fref(
 
 
 def find_input_spins_at_fref_Hz(
-    model: "NRSur7dq4NNModel",
+    model: "NRSur7dq4NNModelGeometric",
     q: float,
     chiA_at_ref: Array,
     chiB_at_ref: Array,
@@ -431,7 +431,7 @@ def find_input_spins_at_fref_Hz(
 
     Parameters
     ----------
-    model        : loaded NRSur7dq4NNModel.
+    model        : loaded NRSur7dq4NNModel (geometric or physical).
     q            : mass ratio m1/m2, in [1, 4].
     chiA_at_ref  : (3,) spin components of body A at f_ref.
     chiB_at_ref  : (3,) spin components of body B at f_ref.

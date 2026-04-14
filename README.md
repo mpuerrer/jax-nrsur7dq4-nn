@@ -30,22 +30,62 @@ import equinox as eqx
 from jax_nrsur7dq4_nn import NRSur7dq4NNModel
 
 # Load model (downloads weights on first run, caches in ~/.jax_nrsur7dq4_nn/)
-model = NRSur7dq4NNModel()
+# Returns waveform on a physical time grid in SI strain units.
+model = NRSur7dq4NNModel(M_total_Msun=60.0, dist_mpc=400.0)
 
 # Single waveform: params = [q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz]
 params = jnp.array([1.5, 0.1, 0.0, 0.3, -0.1, 0.0, 0.2])
-times  = jnp.linspace(-4300., 100., 4096)
-hp, hc = model(times, params)
+hp, hc = model(params)   # arrays on model.times_s grid (seconds)
 
 # JIT-compiled
 jitted = eqx.filter_jit(model)
-hp, hc = jitted(times, params)
+hp, hc = jitted(params)
 
 # Batched over 1000 parameter samples (GPU-efficient)
 params_batch = jnp.ones((1000, 7)).at[:, 0].set(2.0)
-hp_batch, hc_batch = eqx.filter_jit(eqx.filter_vmap(model, in_axes=(None, 0)))(
-    times, params_batch
+hp_batch, hc_batch = eqx.filter_jit(eqx.filter_vmap(model, in_axes=(0,)))(
+    params_batch
 )
+```
+
+The strain amplitude follows the gwsurrogate / LALSuite convention:
+``amp = G M_total / (c² d_L) = M_total_Msun × MTSUN_SI × c / (dist_mpc × Mpc)``.
+
+## One-shot helper and geometric-units interface
+
+`generate_waveform` is a convenience function for one-off use (not JIT/vmap-able):
+
+```python
+from jax_nrsur7dq4_nn import NRSur7dq4NNModelGeometric, generate_waveform
+
+geo_model = NRSur7dq4NNModelGeometric()   # internal geometric units
+params    = jnp.array([2.0, 0.0, 0.0, 0.3, 0.0, 0.0, 0.1])
+
+times_s, hp, hc = generate_waveform(
+    geo_model, params,
+    M_total_Msun = 60.0,       # total mass [solar masses]
+    dist_mpc     = 400.0,      # luminosity distance [Mpc]
+    delta_t_s    = 1.0 / 4096, # sample spacing [seconds]
+    f_low        = 20.0,       # start frequency [Hz]; None = full waveform
+    inclination  = 0.0,
+    phi_ref      = 0.0,
+)
+# times_s : numpy array of sample times in seconds (merger near t ≈ 0)
+# hp, hc  : JAX arrays of physical strain (dimensionless SI)
+```
+
+For direct access in geometric units (time in M, dimensionless strain):
+
+```python
+import jax.numpy as jnp
+from jax_nrsur7dq4_nn import NRSur7dq4NNModelGeometric
+
+geo_model = NRSur7dq4NNModelGeometric()
+MSUN_SEC  = 4.925491025543576e-06         # G M_sun / c^3 [seconds]
+M_total   = 60.0
+dt_M      = (1.0 / 4096) / (M_total * MSUN_SEC)
+t_out_M   = jnp.arange(float(geo_model.t_native[0]), float(geo_model.t_native[-1]), dt_M)
+hp_dim, hc_dim = geo_model(t_out_M, params)  # dimensionless strain
 ```
 
 ## Spins at a reference frequency
@@ -55,7 +95,9 @@ To specify spins at a reference GW frequency (as is standard in parameter
 estimation), use the reference-frequency solver:
 
 ```python
-from jax_nrsur7dq4_nn import find_input_spins_at_fref_Hz
+from jax_nrsur7dq4_nn import NRSur7dq4NNModel, find_input_spins_at_fref_Hz
+
+model = NRSur7dq4NNModel(M_total_Msun=60.0, dist_mpc=400.0)
 
 params, info = find_input_spins_at_fref_Hz(
     model,
@@ -65,7 +107,7 @@ params, info = find_input_spins_at_fref_Hz(
     f_ref_Hz=20.0,         # reference GW frequency in Hz
     M_total_Msun=60.0,     # total mass in solar masses
 )
-hp, hc = model(times, params)
+hp, hc = model(params)
 ```
 
 This solves for the model input spins such that the predicted spin

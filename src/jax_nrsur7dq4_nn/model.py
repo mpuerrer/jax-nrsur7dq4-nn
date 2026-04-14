@@ -1,9 +1,11 @@
 """
-NRSur7dq4NNModel: top-level equinox Module.
+NRSur7dq4NNModelGeometric / NRSur7dq4NNModel: top-level equinox Modules.
 
-Loads all trained piece weights from NRSur7dq4_NN.h5, stores them as
-immutable equinox Module fields, and exposes a single ``__call__`` that
-produces hp, hc polarizations for given time array and physical parameters.
+NRSur7dq4NNModelGeometric loads all trained piece weights from NRSur7dq4_NN.h5
+and evaluates on a caller-supplied time array in geometric units (units of M).
+
+NRSur7dq4NNModel wraps the geometric model with a fixed physical time grid and
+amplitude scale: it is the primary user-facing class that returns physical strain.
 
 Data flow
 ---------
@@ -34,6 +36,18 @@ from jax_nrsur7dq4_nn.harmonics import ylm_vector
 from jax_nrsur7dq4_nn.loader import load_all
 from jax_nrsur7dq4_nn.nn_forward import piece_mlp_forward, tcmlp_forward
 from jax_nrsur7dq4_nn.spline import interpolate_to_grid
+
+
+# ── Physical constants ────────────────────────────────────────────────────
+
+_MTSUN_SI: float = 4.925491025543576e-06
+"""G * M_sun / c^3 in seconds — converts solar masses to seconds."""
+
+_MPC_SI: float = 3.085677581491367e+22
+"""Metres per megaparsec."""
+
+_C_SI: float = 299792458.0
+"""Speed of light in m/s."""
 
 
 # Canonical mode ordering used throughout assembly
@@ -121,17 +135,21 @@ class WignerTable(eqx.Module):
 
 # ── Top-level model ───────────────────────────────────────────────────────
 
-class NRSur7dq4NNModel(eqx.Module):
-    """JAX neural-network surrogate for NRSur7dq4.
+class NRSur7dq4NNModelGeometric(eqx.Module):
+    """JAX neural-network surrogate for NRSur7dq4 — geometric units.
 
-    Load once, call repeatedly with jit/vmap::
+    Evaluates on a caller-supplied time array in units of M::
 
-        model = NRSur7dq4NNModel()
-        hp, hc = eqx.filter_jit(model)(times, params)
+        model = NRSur7dq4NNModelGeometric()
+        t_out = jnp.arange(-4300., 100., dt_M)   # time in units of M
+        hp_dim, hc_dim = eqx.filter_jit(model)(t_out, params)
 
-    Parameters (physical)
+    For physical-units output (strain in SI, times in seconds) use the
+    higher-level :class:`NRSur7dq4NNModel` wrapper instead.
+
+    Parameters (__call__)
     ---------------------
-    t_out  : (M,) time array in units of M (e.g. linspace(-4300, 100, 4096)).
+    t_out  : (M,) time array in units of M.
     params : (7,) array [q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz].
     inclination : polar viewing angle in radians (default 0).
     phi_ref     : reference azimuthal angle in radians (default 0).
@@ -382,3 +400,250 @@ class NRSur7dq4NNModel(eqx.Module):
         )  # (2, M)
 
         return h_out[0].astype(jnp.float32), h_out[1].astype(jnp.float32)
+
+
+# ── Physical-units wrapper ────────────────────────────────────────────────
+
+def generate_waveform(
+    model: NRSur7dq4NNModelGeometric,
+    params: Float[Array, "7"],
+    M_total_Msun: float,
+    dist_mpc: float,
+    delta_t_s: float = 1.0 / 4096,
+    f_low: float | None = None,
+    inclination: float | Array = 0.0,
+    phi_ref: float | Array = 0.0,
+) -> tuple[np.ndarray, Array, Array]:
+    """Generate a waveform in physical (SI) units.
+
+    Converts the model's internal geometric-unit representation to the
+    physical units used in GW data analysis.  The dimensionless strain is
+    interpolated onto a uniformly-spaced time grid with spacing *delta_t_s*
+    seconds and then scaled by the physical amplitude factor
+    ``G M_total / (c^2 d_L)``, matching the convention used by gwsurrogate
+    and LALSuite.
+
+    Parameters
+    ----------
+    model : NRSur7dq4NNModelGeometric
+        Loaded geometric surrogate model.
+    params : (7,) array
+        ``[q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz]``.
+    M_total_Msun : float
+        Total binary mass in solar masses.
+    dist_mpc : float
+        Luminosity distance in megaparsecs.
+    delta_t_s : float
+        Output sample spacing in seconds (default: ``1/4096 ≈ 2.44e-4 s``,
+        i.e. a 4096 Hz sample rate).
+    f_low : float or None
+        Lower frequency cutoff in Hz.  When given, the output waveform
+        starts at the time when the instantaneous GW frequency first
+        reaches *f_low*; earlier data are discarded.  If *None*, the
+        full native grid is used (starting at t ≈ −4300 M).
+    inclination : float or Array
+        Inclination angle in radians (default 0 = face-on).
+    phi_ref : float or Array
+        Reference azimuthal angle in radians (default 0).
+
+    Returns
+    -------
+    times_s : numpy.ndarray, shape (N,)
+        Sample times in seconds.  Merger is near t ≈ 0.
+    hp : JAX array, shape (N,)
+        Plus polarization in physical strain (dimensionless SI units).
+    hc : JAX array, shape (N,)
+        Cross polarization in physical strain (dimensionless SI units).
+
+    Notes
+    -----
+    The time conversion is ``t_s = (t / M) × M_total_Msun × MTSUN_SI``
+    where ``MTSUN_SI = G M_⊙ / c³ ≈ 4.926 × 10⁻⁶ s``.
+
+    The strain amplitude scale is
+
+    .. math::
+
+        A = \\frac{G M_{\\rm total}}{c^2 d_L}
+          = \\frac{M_{\\rm total,\\odot} \\times {\\rm MTSUN\\_SI} \\times c}{d_L}
+
+    matching ``amp_scale`` in gwsurrogate ``surrogate.py`` (line ~2043).
+
+    Examples
+    --------
+    >>> model = NRSur7dq4NNModelGeometric()
+    >>> import jax.numpy as jnp
+    >>> params = jnp.array([2.0, 0.0, 0.0, 0.3, 0.0, 0.0, 0.1])
+    >>> times_s, hp, hc = generate_waveform(
+    ...     model, params, M_total_Msun=60.0, dist_mpc=400.0,
+    ...     delta_t_s=1.0/4096, f_low=20.0,
+    ... )
+    """
+    t_scale = M_total_Msun * _MTSUN_SI    # seconds per M
+    dt_M    = delta_t_s / t_scale         # step size in units of M
+
+    t_start_M = float(model.t_native[0])
+    t_end_M   = float(model.t_native[-1])
+
+    if f_low is not None:
+        # The model's omega(t) is the orbital angular frequency in rad/M.
+        # The GW frequency is f_GW = omega / (pi * t_scale) [Hz], so the
+        # orbital frequency corresponding to f_low is:
+        #   omega_low = pi * f_low * t_scale  [rad/M]
+        from jax_nrsur7dq4_nn.fref import _omega_to_tref, _safe_inspiral_range
+
+        omega_low = float(np.pi * f_low * t_scale)
+        dyn = model.get_dynamics(params)
+        n_safe, omega_max_safe = _safe_inspiral_range(dyn["omega"])
+
+        if omega_low > omega_max_safe:
+            raise ValueError(
+                f"f_low={f_low:.1f} Hz exceeds the maximum safe GW frequency "
+                f"({omega_max_safe / (np.pi * t_scale):.1f} Hz) for "
+                f"M_total={M_total_Msun} Msun.  Use a lower f_low."
+            )
+
+        if omega_low > float(dyn["omega"][0]):
+            # f_low is within the model's frequency range — crop to that time
+            t_start_M = float(
+                _omega_to_tref(dyn["t_native"], dyn["omega"], omega_low,
+                               n_safe=n_safe)
+            )
+        # else: f_low is below the starting frequency; use full native grid
+
+    # Build output time grid in geometric units
+    t_out_M = jnp.arange(t_start_M, t_end_M, dt_M)
+
+    # Evaluate dimensionless strain
+    hp_dim, hc_dim = model(t_out_M, params, inclination, phi_ref)
+
+    # Physical time array in seconds (merger near t ≈ 0)
+    times_s = np.asarray(t_out_M) * t_scale
+
+    # Physical strain:  h = G M_total M_sun / (c^2 d_L)
+    #                     = M_total_Msun * MTSUN_SI * C_SI / (dist_mpc * MPC_SI)
+    amp_scale = M_total_Msun * _MTSUN_SI * _C_SI / (dist_mpc * _MPC_SI)
+    hp = hp_dim * amp_scale
+    hc = hc_dim * amp_scale
+
+    return times_s, hp, hc
+
+
+# ── Primary user-facing model (physical units) ────────────────────────────
+
+class NRSur7dq4NNModel(eqx.Module):
+    """JAX neural-network surrogate for NRSur7dq4 — physical units.
+
+    Primary user-facing class.  Wraps :class:`NRSur7dq4NNModelGeometric`
+    with a fixed physical time grid and amplitude scale pre-computed at
+    construction time.  Fully compatible with :func:`eqx.filter_jit` and
+    :func:`eqx.filter_vmap`::
+
+        model = NRSur7dq4NNModel(M_total_Msun=60., dist_mpc=400.)
+        times_s = model.times_s          # numpy array of sample times [s]
+
+        hp, hc = model(params)           # eager
+        hp, hc = eqx.filter_jit(model)(params)
+
+        batched = eqx.filter_jit(eqx.filter_vmap(model, in_axes=(0,)))
+        hp_batch, hc_batch = batched(params_batch)
+
+    Parameters (constructor)
+    ------------------------
+    M_total_Msun : float
+        Total binary mass in solar masses.
+    dist_mpc : float
+        Luminosity distance in megaparsecs.
+    delta_t_s : float
+        Sample spacing in seconds (default: 1/4096 ≈ 2.44e-4 s).
+    t_start_s : float or None
+        Start time in seconds.  Default: native grid start (t ≈ −4300 M).
+        Pass a fixed value to crop to a desired low-frequency cutoff without
+        re-running the frequency inversion on every call.
+    geometric_model : NRSur7dq4NNModelGeometric or None
+        Pre-loaded geometric model to wrap.  If *None*, loads from *h5path*.
+        Pass an already-loaded instance when creating multiple physical models
+        for different masses or distances from the same weights.
+    h5path : path or None
+        Path to HDF5 weights file.  Only used when *geometric_model* is *None*.
+    """
+
+    _inner:    NRSur7dq4NNModelGeometric
+    t_out_M:   Array                           # fixed output grid in units of M
+    t_scale:   float = eqx.field(static=True)  # M_total_Msun * MTSUN_SI [s/M]
+    amp_scale: float = eqx.field(static=True)  # G M_total / (c² d_L)
+
+    def __init__(
+        self,
+        M_total_Msun: float,
+        dist_mpc: float,
+        delta_t_s: float = 1.0 / 4096,
+        t_start_s: float | None = None,
+        geometric_model: NRSur7dq4NNModelGeometric | None = None,
+        h5path=None,
+    ):
+        if geometric_model is not None:
+            self._inner = geometric_model
+        else:
+            self._inner = NRSur7dq4NNModelGeometric(h5path)
+
+        self.t_scale   = M_total_Msun * _MTSUN_SI
+        self.amp_scale = M_total_Msun * _MTSUN_SI * _C_SI / (dist_mpc * _MPC_SI)
+
+        dt_M      = delta_t_s / self.t_scale
+        t_start_M = (
+            t_start_s / self.t_scale
+            if t_start_s is not None
+            else float(self._inner.t_native[0])
+        )
+        t_end_M = float(self._inner.t_native[-1])
+        self.t_out_M = jnp.arange(t_start_M, t_end_M, dt_M)
+
+    # ── Properties ────────────────────────────────────────────────────────
+
+    @property
+    def times_s(self) -> np.ndarray:
+        """Sample times in seconds as a numpy array (merger near t ≈ 0)."""
+        return np.asarray(self.t_out_M) * self.t_scale
+
+    @property
+    def t_native(self) -> Array:
+        """Native time grid in units of M (230 points, from the geometric model)."""
+        return self._inner.t_native
+
+    # ── Delegated methods ──────────────────────────────────────────────────
+
+    def get_dynamics(
+        self,
+        params: Float[Array, "7"],
+    ) -> dict:
+        """Compute spin trajectories and orbital frequency on the native grid.
+
+        Delegates to :meth:`NRSur7dq4NNModelGeometric.get_dynamics`.
+        See that method for full documentation.
+        """
+        return self._inner.get_dynamics(params)
+
+    # ── Forward pass ──────────────────────────────────────────────────────
+
+    def __call__(
+        self,
+        params: Float[Array, "7"],
+        inclination: float | Array = 0.0,
+        phi_ref: float | Array = 0.0,
+    ) -> tuple[Array, Array]:
+        """Evaluate the waveform in physical strain units.
+
+        Parameters
+        ----------
+        params : (7,) array [q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz].
+        inclination : inclination angle in radians (default 0 = face-on).
+        phi_ref : reference azimuthal angle in radians (default 0).
+
+        Returns
+        -------
+        hp, hc : (N,) float32 — plus/cross polarizations in physical strain,
+            sampled at the times given by :attr:`times_s`.
+        """
+        hp_dim, hc_dim = self._inner(self.t_out_M, params, inclination, phi_ref)
+        return hp_dim * self.amp_scale, hc_dim * self.amp_scale

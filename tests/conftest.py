@@ -49,8 +49,8 @@ def h5_path():
 
 @pytest.fixture(scope="session")
 def model(h5_path):
-    from jax_nrsur7dq4_nn import NRSur7dq4NNModel
-    return NRSur7dq4NNModel(h5_path)
+    from jax_nrsur7dq4_nn import NRSur7dq4NNModelGeometric
+    return NRSur7dq4NNModelGeometric(h5_path)
 
 
 @pytest.fixture(scope="session")
