@@ -22,6 +22,8 @@ Example
 >>> hp, hc = model(params)
 """
 
+from jax_nrsur7dq4_nn.bilby_likelihood import JAXGravitationalWaveTransient
+from jax_nrsur7dq4_nn.bilby_source import nrsur7dq4_nn_frequency_domain
 from jax_nrsur7dq4_nn.fref import (
     find_input_spins_at_fref,
     find_input_spins_at_fref_Hz,
@@ -40,5 +42,7 @@ __all__ = [
     "find_input_spins_at_fref",
     "find_input_spins_at_fref_Hz",
     "find_input_spins_at_tref",
+    "JAXGravitationalWaveTransient",
+    "nrsur7dq4_nn_frequency_domain",
 ]
 __version__ = "0.1.0"
