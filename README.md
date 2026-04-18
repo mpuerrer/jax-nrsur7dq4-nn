@@ -25,6 +25,8 @@ pip install "jax-nrsur7dq4-nn[gpu]"
 ## Quick start
 
 ```python
+import jax
+jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import equinox as eqx
 from jax_nrsur7dq4_nn import NRSur7dq4NNModel
