@@ -23,6 +23,27 @@ _MTSUN_SI: float = 4.925491025543576e-06
 _MPC_SI: float = 3.085677581491367e+22
 _C_SI: float = 299792458.0
 
+_process_model = None
+
+
+def set_process_model(model) -> None:
+    """Set a process-level geometric model used as fallback by the source function.
+
+    For multiprocessing with spawn, call this in the main process (so it can
+    evaluate the likelihood locally) and in each worker via a pool initializer.
+    Then set ``geometric_model=None`` in ``waveform_arguments`` so that the
+    heavy model object is not pickled with the bilby likelihood.
+    """
+    global _process_model
+    _process_model = model
+
+
+def init_process_model() -> None:
+    """Pool initializer for spawn workers: loads the surrogate model."""
+    from jax_nrsur7dq4_nn import NRSur7dq4NNModelGeometric
+
+    set_process_model(NRSur7dq4NNModelGeometric())
+
 
 def _tukey_window(N: int, alpha: float) -> np.ndarray:
     """Tukey window identical to ``scipy.signal.windows.tukey``."""
@@ -92,7 +113,12 @@ def nrsur7dq4_nn_frequency_domain(
     """
     import jax.numpy as jnp
 
-    geometric_model = kwargs["geometric_model"]
+    geometric_model = kwargs.get("geometric_model") or _process_model
+    if geometric_model is None:
+        raise RuntimeError(
+            "No geometric model available. Either pass geometric_model in "
+            "waveform_arguments or call set_process_model() first."
+        )
     duration = float(kwargs.get("duration", 8.0))
     f_s = float(kwargs.get("sampling_frequency", 4096.0))
     tukey_alpha = float(kwargs.get("tukey_alpha", 0.1))
