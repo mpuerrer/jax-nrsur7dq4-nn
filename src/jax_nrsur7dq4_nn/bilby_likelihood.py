@@ -424,15 +424,9 @@ class JAXGravitationalWaveTransient:
             return jitted_batched
 
         def chunked_fn(params_batch):
-            n = params_batch.shape[0]
-            n_chunks = (n + chunk_size - 1) // chunk_size
             results = []
-            for i in range(n_chunks):
-                chunk = jax.lax.dynamic_slice(
-                    params_batch, (i * chunk_size, 0),
-                    (min(chunk_size, n - i * chunk_size), params_batch.shape[1]),
-                )
-                results.append(jitted_batched(chunk))
+            for start in range(0, params_batch.shape[0], chunk_size):
+                results.append(jitted_batched(params_batch[start:start + chunk_size]))
             return jnp.concatenate(results)
 
         return chunked_fn
