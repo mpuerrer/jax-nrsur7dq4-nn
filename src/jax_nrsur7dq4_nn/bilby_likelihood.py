@@ -28,6 +28,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Float
 
+from jax_nrsur7dq4_nn.bilby_source import build_td_grid
 from jax_nrsur7dq4_nn.detector_response import (
     antenna_response_plus_cross,
     time_delay_from_geocenter,
@@ -80,21 +81,24 @@ class JAXGravitationalWaveTransient:
         duration: float,
         sampling_frequency: float,
         tukey_alpha: float = 0.1,
+        post_merger: float = 2.0,
     ):
         self.geometric_model = geometric_model
         self.duration = float(duration)
         self.sampling_frequency = float(sampling_frequency)
         self.tukey_alpha = float(tukey_alpha)
+        self.post_merger = float(post_merger)
 
-        N = int(duration * sampling_frequency)
-        dt = 1.0 / sampling_frequency
-        t_start = -duration
+        # Shared grid: surrogate peak (t_M=0) lands at t=0 with `post_merger`
+        # seconds of room after it, matching bilby_source.py.
+        N, dt, t_start, t_phys_np = build_td_grid(
+            duration, sampling_frequency, post_merger,
+        )
 
         # FFT infrastructure (static, computed once)
         freqs_fft_np = np.fft.rfftfreq(N, d=dt)
         phase_corr_np = np.exp(-2j * np.pi * freqs_fft_np * t_start)
         window_np = _tukey_window(N, tukey_alpha)
-        t_phys_np = t_start + np.arange(N) * dt
 
         self._N = N
         self._dt = dt
@@ -148,6 +152,7 @@ class JAXGravitationalWaveTransient:
         sampling_frequency: float,
         geometric_model: NRSur7dq4NNModelGeometric | None = None,
         tukey_alpha: float = 0.1,
+        post_merger: float = 2.0,
     ):
         """Construct from a bilby ``InterferometerList``.
 
@@ -185,6 +190,7 @@ class JAXGravitationalWaveTransient:
             duration=duration,
             sampling_frequency=sampling_frequency,
             tukey_alpha=tukey_alpha,
+            post_merger=post_merger,
         )
 
     def _generate_fd_waveform(

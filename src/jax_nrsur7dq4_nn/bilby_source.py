@@ -56,6 +56,50 @@ def _tukey_window(N: int, alpha: float) -> np.ndarray:
     )
 
 
+def build_td_grid(
+    duration: float,
+    sampling_frequency: float,
+    post_merger: float = 2.0,
+):
+    """Construct the TD evaluation grid used by the bilby/JAX adapters.
+
+    The grid is chosen so that the surrogate peak (``t_M = 0``) lands inside
+    the buffer with ``post_merger`` seconds of room after it. After the FD
+    phase correction ``exp(-2πi f t_start)``, the returned frequency-domain
+    strain represents a TD signal whose peak is at ``t = 0`` in the FD
+    reference frame — bilby's IFO then shifts that to ``geocent_time``.
+
+    Parameters
+    ----------
+    duration : float
+        Analysis segment duration [s].
+    sampling_frequency : float
+        Sampling frequency [Hz].
+    post_merger : float
+        Seconds of buffer space after the waveform peak. Must be large
+        enough for the ringdown (≳ 50 M for NRSur7dq4) and the Tukey
+        roll-off not to bite into the merger/ringdown. Default 2.0 s.
+
+    Returns
+    -------
+    N : int
+    dt : float
+    t_start : float
+        First sample's physical time (``t_M = 0`` at ``t = 0``).
+    t_phys : np.ndarray of shape (N,)
+    """
+    if not (0.0 < post_merger <= duration):
+        raise ValueError(
+            f"post_merger must satisfy 0 < post_merger <= duration, "
+            f"got post_merger={post_merger}, duration={duration}"
+        )
+    N = int(duration * sampling_frequency)
+    dt = 1.0 / sampling_frequency
+    t_start = -(duration - post_merger)
+    t_phys = t_start + np.arange(N) * dt
+    return N, dt, t_start, t_phys
+
+
 def nrsur7dq4_nn_frequency_domain(
     frequency_array,
     mass_1,
@@ -123,6 +167,7 @@ def nrsur7dq4_nn_frequency_domain(
     f_s = float(kwargs.get("sampling_frequency", 4096.0))
     tukey_alpha = float(kwargs.get("tukey_alpha", 0.1))
     f_ref = float(kwargs.get("reference_frequency", 20.0))
+    post_merger = float(kwargs.get("post_merger", 2.0))
 
     # ── 1. Convert bilby spin parameters → Cartesian + inclination ───────
     # For NRSur7dq4, spins are defined at the starting frequency.
@@ -149,11 +194,10 @@ def nrsur7dq4_nn_frequency_domain(
     sur_params = jnp.array([q, s1x, s1y, s1z, s2x, s2y, s2z], dtype=jnp.float64)
 
     # ── 2. Build time grid and evaluate surrogate ────────────────────────
-    N = int(duration * f_s)
-    dt = 1.0 / f_s
-    t_start = -duration
-
-    t_phys = t_start + np.arange(N) * dt
+    # Grid places the surrogate peak (t_M=0) at t=0 with `post_merger`
+    # seconds of buffer after it, so the ringdown is captured and the
+    # Tukey roll-off never touches the merger.
+    N, dt, t_start, t_phys = build_td_grid(duration, f_s, post_merger)
     t_M = t_phys / M_total_sec
 
     t_native_min = float(geometric_model.t_native[0])
