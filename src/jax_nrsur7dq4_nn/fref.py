@@ -550,6 +550,80 @@ def find_input_spins_at_fref(
     return params_out, info
 
 
+def find_input_spins_gwsur(
+    dyn_sur,
+    q: float,
+    chiA_at_ref: np.ndarray,
+    chiB_at_ref: np.ndarray,
+    f_ref_Hz: float,
+    M_total_Msun: float,
+) -> tuple[np.ndarray, dict]:
+    """Find model input parameters via gwsurrogate ODE backward integration.
+
+    Drop-in replacement for :func:`find_input_spins_at_fref_Hz` that uses
+    gwsurrogate's internal dynamics surrogate to integrate the spin equations
+    of motion backward from ``t_ref`` to ``t[0]``.  The returned t0 spins are
+    numerically identical to what ``gwsurrogate.NRSur7dq4(f_ref=...)`` uses
+    internally, so the JAX NN waveform evaluated at those spins agrees with
+    gwsurrogate to the NN training residual level — without any Newton
+    convergence issues for strongly-precessing configurations.
+
+    Parameters
+    ----------
+    dyn_sur
+        gwsurrogate dynamics surrogate object, obtained via::
+
+            sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
+            dyn_sur = sur._sur_dimless.dynamics_sur
+
+    q            : mass ratio m1/m2, in [1, 4].
+    chiA_at_ref  : (3,) spin of body A at f_ref.
+    chiB_at_ref  : (3,) spin of body B at f_ref.
+    f_ref_Hz     : reference GW frequency in Hz.
+    M_total_Msun : total mass in solar masses.
+
+    Returns
+    -------
+    params : (7,) ndarray [q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz]
+        Model input parameters with spins at t[0].
+    info : dict
+        ``t_ref`` (float, M), ``omega_ref`` (float, rad/M),
+        ``f_ref_Hz``, ``M_total_Msun``, ``converged`` (always True),
+        ``backend`` ("gwsurrogate").
+    """
+    M_sec = M_total_Msun * MTSUN_SI
+    omega_ref = float(np.pi * f_ref_Hz * M_sec)
+
+    chiA = np.asarray(chiA_at_ref, dtype=np.float64)
+    chiB = np.asarray(chiB_at_ref, dtype=np.float64)
+
+    try:
+        t_ref = float(
+            dyn_sur._get_t_from_omega(omega_ref, q, chiA.copy(), chiB.copy(), 0.0, None)
+        )
+    except AttributeError as exc:
+        raise RuntimeError(
+            "Could not call dyn_sur._get_t_from_omega. "
+            "The gwsurrogate internal API may have changed. "
+            "Obtain dyn_sur via: sur._sur_dimless.dynamics_sur"
+        ) from exc
+
+    _, _, chiA_traj, chiB_traj, _ = dyn_sur(
+        q, chiA.copy(), chiB.copy(), omega_ref=omega_ref
+    )
+
+    params_out = np.concatenate([[float(q)], chiA_traj[0], chiB_traj[0]])
+    info = {
+        "t_ref": t_ref,
+        "f_ref_Hz": f_ref_Hz,
+        "M_total_Msun": M_total_Msun,
+        "omega_ref": omega_ref,
+        "converged": True,
+        "backend": "gwsurrogate",
+    }
+    return params_out, info
+
+
 def find_input_spins_at_fref_Hz(
     model: "NRSur7dq4NNModelGeometric",
     q: float,

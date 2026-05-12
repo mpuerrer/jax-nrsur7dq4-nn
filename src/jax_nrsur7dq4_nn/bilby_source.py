@@ -14,12 +14,17 @@ Cartesian spins ``(s1, s2)`` interpreted at ``reference_frequency`` — the
 standard LALSimulation / PE convention.  The JAX NN itself is trained with
 spins at the start of its native time grid (~-4300 M); these two references
 differ substantially for strongly-precessing systems because the spins
-precess over the inspiral.  We close the gap by running the Newton solver
-in :mod:`jax_nrsur7dq4_nn.fref` to remap
-``(s1, s2)_at_fref → (s1, s2)_at_t[0]`` before evaluating the NN, matching
-``gwsurrogate.LoadSurrogate(...).__call__(f_ref=...)``.
+precess over the inspiral.
 
-The same remap also returns the reference time fixed by the requested
+By default the spin remap uses gwsurrogate's ODE backward integration
+(``spin_remap_backend="gwsurrogate"``), which gives t0 spins numerically
+identical to those used internally by ``gwsurrogate.NRSur7dq4(f_ref=...)``.
+This avoids Newton convergence failures for strongly-precessing configurations
+and eliminates the ~0.7% mismatch that accumulated when using the JAX Newton
+solver for those cases.  The Newton solver is still available via
+``spin_remap_backend="newton"`` for use without a gwsurrogate installation.
+
+The remap also returns the reference time ``t_ref`` fixed by the requested
 spins-at-``reference_frequency`` state. The surrogate is evaluated with that
 ``t_ref`` so that ``orbphase(t_ref) = 0`` and the frame is anchored there —
 matching the ``dynamics_sur(omega_ref=...)`` convention used by
@@ -36,7 +41,54 @@ _MTSUN_SI: float = 4.925491025543576e-06
 _MPC_SI: float = 3.085677581491367e+22
 _C_SI: float = 299792458.0
 
+class LazyDynSur:
+    """Picklable lazy-loading proxy for gwsurrogate's dynamics surrogate.
+
+    gwsurrogate's internal dynamics surrogate contains locally-defined
+    functions that cannot be pickled, making it incompatible with
+    ``forkserver`` multiprocessing pools.  This proxy is picklable: it
+    holds no gwsurrogate state, and loads
+    ``gwsurrogate.LoadSurrogate("NRSur7dq4")._sur_dimless.dynamics_sur``
+    on first use inside each process, then caches the result.
+
+    Usage in ``waveform_arguments``::
+
+        waveform_arguments = dict(
+            geometric_model=geo_model,
+            gwsurrogate_dyn_sur=LazyDynSur(),
+            ...
+        )
+
+    Each worker pays the ~1 s gwsurrogate load cost once, on its first
+    likelihood evaluation, rather than at pool construction time.
+    """
+
+    def __init__(self):
+        self._inner = None
+
+    def _load(self):
+        if self._inner is None:
+            import gwsurrogate
+            sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
+            self._inner = sur._sur_dimless.dynamics_sur
+        return self._inner
+
+    def __call__(self, *args, **kwargs):
+        return self._load()(*args, **kwargs)
+
+    def __getattr__(self, name):
+        if name == "_inner":
+            raise AttributeError(name)
+        return getattr(self._load(), name)
+
+    def __reduce__(self):
+        # Pickle as a fresh unloaded instance — workers each load gwsurrogate
+        # themselves on first use.
+        return (self.__class__, ())
+
+
 _process_model = None
+_process_dyn_sur = None
 
 
 def set_process_model(model) -> None:
@@ -51,11 +103,35 @@ def set_process_model(model) -> None:
     _process_model = model
 
 
+def set_process_dyn_sur(dyn_sur) -> None:
+    """Set a process-level gwsurrogate dynamics surrogate for spin remapping.
+
+    Obtain ``dyn_sur`` via::
+
+        sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
+        dyn_sur = sur._sur_dimless.dynamics_sur
+
+    For multiprocessing with spawn, call this (or :func:`init_process_gwsurrogate`)
+    in each worker initializer.  Then omit ``gwsurrogate_dyn_sur`` from
+    ``waveform_arguments`` so the object is not pickled with the likelihood.
+    """
+    global _process_dyn_sur
+    _process_dyn_sur = dyn_sur
+
+
 def init_process_model() -> None:
     """Pool initializer for spawn workers: loads the surrogate model."""
     from jax_nrsur7dq4_nn import NRSur7dq4NNModelGeometric
 
     set_process_model(NRSur7dq4NNModelGeometric())
+
+
+def init_process_gwsurrogate() -> None:
+    """Pool initializer for spawn workers: loads the gwsurrogate dynamics surrogate."""
+    import gwsurrogate
+
+    sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
+    set_process_dyn_sur(sur._sur_dimless.dynamics_sur)
 
 
 def _tukey_window(N: int, alpha: float) -> np.ndarray:
@@ -159,8 +235,26 @@ def nrsur7dq4_nn_frequency_domain(
         Reference phase [rad].
     **kwargs
         Must contain ``geometric_model`` (:class:`NRSur7dq4NNModelGeometric`).
-        Optional: ``duration``, ``sampling_frequency``, ``tukey_alpha``,
-        ``reference_frequency``, ``minimum_frequency``.
+        Optional keys:
+
+        ``duration``, ``sampling_frequency``, ``tukey_alpha``,
+        ``reference_frequency``, ``minimum_frequency``
+
+        ``spin_remap_backend`` : ``"gwsurrogate"`` (default) or ``"newton"``.
+            Selects how spins at ``reference_frequency`` are mapped to the NN
+            input spins at t[0].  The gwsurrogate backend uses ODE backward
+            integration and is more accurate for strongly-precessing systems;
+            it requires either ``gwsurrogate_dyn_sur`` below or a prior call
+            to :func:`set_process_dyn_sur`.  The Newton backend uses the
+            JAX-based solver in :mod:`jax_nrsur7dq4_nn.fref` and does not
+            require gwsurrogate at inference time.
+
+        ``gwsurrogate_dyn_sur`` : gwsurrogate dynamics surrogate object.
+            Required when ``spin_remap_backend="gwsurrogate"`` unless
+            :func:`set_process_dyn_sur` was called beforehand.  Obtain via::
+
+                sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
+                dyn_sur = sur._sur_dimless.dynamics_sur
 
     Returns
     -------
@@ -207,16 +301,37 @@ def nrsur7dq4_nn_frequency_domain(
     # ── 2. Remap spins: (s1, s2)_at_fref → (s1, s2)_at_t[0] ──────────────
     # bilby supplies spins at reference_frequency (the LALSim convention),
     # but the NN is trained with spins at the start of its native time grid.
-    # Run the JAX Newton solver to find the spin input parameters that the
-    # NN must take to produce the requested spins at t_ref = t(omega_ref).
-    from jax_nrsur7dq4_nn.fref import find_input_spins_at_fref_Hz
-
     chiA_at_fref = np.array([s1x, s1y, s1z])
     chiB_at_fref = np.array([s2x, s2y, s2z])
-    sur_params_remap, _remap_info = find_input_spins_at_fref_Hz(
-        geometric_model, q, chiA_at_fref, chiB_at_fref,
-        f_ref_Hz=f_ref, M_total_Msun=M_total,
-    )
+
+    spin_remap_backend = kwargs.get("spin_remap_backend", "gwsurrogate")
+
+    if spin_remap_backend == "gwsurrogate":
+        dyn_sur = kwargs.get("gwsurrogate_dyn_sur") or _process_dyn_sur
+        if dyn_sur is None:
+            raise RuntimeError(
+                "spin_remap_backend='gwsurrogate' requires a gwsurrogate "
+                "dynamics surrogate. Pass gwsurrogate_dyn_sur in "
+                "waveform_arguments, or call set_process_dyn_sur() / "
+                "init_process_gwsurrogate() before evaluating the likelihood."
+            )
+        from jax_nrsur7dq4_nn.fref import find_input_spins_gwsur
+        sur_params_remap, _remap_info = find_input_spins_gwsur(
+            dyn_sur, q, chiA_at_fref, chiB_at_fref,
+            f_ref_Hz=f_ref, M_total_Msun=M_total,
+        )
+    elif spin_remap_backend == "newton":
+        from jax_nrsur7dq4_nn.fref import find_input_spins_at_fref_Hz
+        sur_params_remap, _remap_info = find_input_spins_at_fref_Hz(
+            geometric_model, q, chiA_at_fref, chiB_at_fref,
+            f_ref_Hz=f_ref, M_total_Msun=M_total,
+        )
+    else:
+        raise ValueError(
+            f"Unknown spin_remap_backend={spin_remap_backend!r}. "
+            "Choose 'gwsurrogate' or 'newton'."
+        )
+
     sur_params = jnp.asarray(sur_params_remap, dtype=jnp.float64)
 
     # ── 3. Build time grid and evaluate surrogate ────────────────────────

@@ -23,11 +23,18 @@ Example
 """
 
 from jax_nrsur7dq4_nn.bilby_likelihood import JAXGravitationalWaveTransient
-from jax_nrsur7dq4_nn.bilby_source import build_td_grid, nrsur7dq4_nn_frequency_domain
+from jax_nrsur7dq4_nn.bilby_source import (
+    LazyDynSur,
+    build_td_grid,
+    init_process_gwsurrogate,
+    nrsur7dq4_nn_frequency_domain,
+    set_process_dyn_sur,
+)
 from jax_nrsur7dq4_nn.fref import (
     find_input_spins_at_fref,
     find_input_spins_at_fref_Hz,
     find_input_spins_at_tref,
+    find_input_spins_gwsur,
 )
 from jax_nrsur7dq4_nn.model import (
     NRSur7dq4NNModel,
@@ -42,8 +49,12 @@ __all__ = [
     "find_input_spins_at_fref",
     "find_input_spins_at_fref_Hz",
     "find_input_spins_at_tref",
+    "find_input_spins_gwsur",
     "JAXGravitationalWaveTransient",
     "nrsur7dq4_nn_frequency_domain",
     "build_td_grid",
+    "set_process_dyn_sur",
+    "init_process_gwsurrogate",
+    "LazyDynSur",
 ]
 __version__ = "0.1.0"
