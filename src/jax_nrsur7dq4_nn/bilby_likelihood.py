@@ -269,18 +269,31 @@ class JAXGravitationalWaveTransient:
 
         Parameters
         ----------
-        params : (16 or 17,) array
+        params : (16,) or (17,) array
             [q, s1x, s1y, s1z, s2x, s2y, s2z, M_total, d_L, iota, phi_ref,
-             ra, dec, psi, t_geo, (gmst), (t_ref_M)]
+             ra, dec, psi, t_geo, gmst, t_ref_M?]
 
-            Where t_geo = geocent_time relative to segment start, i.e.
-            ``geocent_time - start_time`` (to avoid float64 precision loss
-            from ~1e9 GPS times).
+            Columns 0-15 are required; ``t_ref_M`` at index 16 is optional
+            and, when supplied by :meth:`convert_bilby_samples` with the
+            default ``remap_spins_to_t0=True``, carries the gwsurrogate-
+            matched reference time so the waveform uses the same ``t_ref``
+            as the spin remap.  If absent, ``t_ref_M`` is recomputed from
+            the NN dynamics at ``reference_frequency``.
+
+            ``t_geo = geocent_time - start_time`` to avoid float64
+            precision loss from ~1e9 GPS times.
 
         Returns
         -------
         log_l : scalar
         """
+        if params.shape[0] < 16:
+            raise ValueError(
+                f"params has {params.shape[0]} columns; expected 16 or 17. "
+                "Columns 0-15 [q, s1x, s1y, s1z, s2x, s2y, s2z, M_total, "
+                "d_L, iota, phi_ref, ra, dec, psi, t_geo, gmst] are "
+                "required; index 16 (t_ref_M) is optional."
+            )
         q, s1x, s1y, s1z, s2x, s2y, s2z = params[0:7]
         M_total = params[7]
         d_L = params[8]
@@ -290,8 +303,6 @@ class JAXGravitationalWaveTransient:
         dec = params[12]
         psi = params[13]
         t_geo = params[14]
-        if params.shape[0] <= 15:
-            raise ValueError("params must include gmst at index 15.")
         gmst = params[15]
         t_ref_M = params[16] if params.shape[0] > 16 else None
 
