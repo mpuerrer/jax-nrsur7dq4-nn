@@ -20,6 +20,8 @@ dependencies = [
 [project.optional-dependencies]
 gpu = ["jax[cuda12]"]
 dev = [
+    "bilby",
+    "matplotlib",
     "pytest",
     "pytest-cov",
     "ruff",

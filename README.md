@@ -20,6 +20,8 @@ It is designed for use with GPU-accelerated samplers such as
 pip install jax-nrsur7dq4-nn
 # For GPU support:
 pip install "jax-nrsur7dq4-nn[gpu]"
+# For tests, notebooks, and development tools:
+pip install "jax-nrsur7dq4-nn[dev]"
 ```
 
 ## Quick start
