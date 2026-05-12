@@ -35,7 +35,11 @@ from jax_nrsur7dq4_nn.assembly import assemble_strain, rotate_modes
 from jax_nrsur7dq4_nn.harmonics import ylm_vector
 from jax_nrsur7dq4_nn.loader import load_all
 from jax_nrsur7dq4_nn.nn_forward import piece_mlp_forward, tcmlp_forward
-from jax_nrsur7dq4_nn.spline import interpolate_to_grid
+from jax_nrsur7dq4_nn.spline import (
+    _build_spline_coeffs,
+    _eval_spline,
+    interpolate_to_grid,
+)
 
 
 # ── Physical constants ────────────────────────────────────────────────────
@@ -54,6 +58,24 @@ _C_SI: float = 299792458.0
 CANONICAL_MODES: list[tuple[int, int]] = [
     (ell, m) for ell in range(2, 5) for m in range(-ell, ell + 1)
 ]
+
+
+def _shift_orbphase_to_tref(
+    orbphase64: Float[Array, " T"],
+    t_native: Float[Array, " T"],
+    t_ref: float | Array,
+) -> Float[Array, " T"]:
+    """Shift orbphase so that ``orbphase(t_ref) = 0``.
+
+    Matches NRSur7dq4's ``dynamics_sur(t_ref=...)`` convention.  The shift
+    enters the Wigner-D rotation as a per-mode factor ``e^{-i m δ}``, which
+    is what makes the resulting inertial-frame modes agree with NRSur7dq4
+    mode-by-mode.
+    """
+    coeffs = _build_spline_coeffs(t_native, orbphase64)
+    t_ref_arr = jnp.atleast_1d(jnp.asarray(t_ref, dtype=jnp.float64))
+    phi_at_tref = _eval_spline(t_ref_arr, t_native, orbphase64, coeffs)[0]
+    return orbphase64 - phi_at_tref
 
 
 # ── Sub-module types ──────────────────────────────────────────────────────
@@ -223,6 +245,7 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
     def get_dynamics(
         self,
         params: Float[Array, "7"],
+        t_ref: float | Array | None = None,
     ) -> dict[str, Array]:
         """Compute spin trajectories and orbital frequency on the native grid.
 
@@ -235,6 +258,11 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         ----------
         params : (7,) physical parameters [q, chiAx, chiAy, chiAz,
                  chiBx, chiBy, chiBz].
+        t_ref : float or None
+            Reference time in units of M.  When given, the returned
+            ``orbphase`` is shifted so that ``orbphase(t_ref) = 0``,
+            matching NRSur7dq4's ``dynamics_sur(t_ref=...)`` convention.
+            When *None* (default), ``orbphase(t[0]) = 0`` as before.
 
         Returns
         -------
@@ -284,10 +312,13 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         )
         omega = omega_out[0]
 
-        # 4. Integrate omega → orbital phase
-        orbphase = (
-            omega.astype(jnp.float64) @ self.phase_matrix.T
-        ).astype(jnp.float32)
+        # 4. Integrate omega → orbital phase, optionally shifted to zero at t_ref
+        orbphase64 = omega.astype(jnp.float64) @ self.phase_matrix.T
+        if t_ref is not None:
+            orbphase64 = _shift_orbphase_to_tref(
+                orbphase64, self.t_native, t_ref,
+            )
+        orbphase = orbphase64.astype(jnp.float32)
 
         return {
             "t_native": self.t_native,
@@ -305,6 +336,7 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         params: Float[Array, "7"],
         inclination: float | Array = 0.0,
         phi_ref: float | Array = 0.0,
+        t_ref: float | Array | None = None,
     ) -> tuple[Array, Array]:
         """Evaluate the waveform surrogate.
 
@@ -315,6 +347,13 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
                       chiBx, chiBy, chiBz].
         inclination : inclination angle in radians.
         phi_ref     : reference azimuthal angle in radians.
+        t_ref       : reference time in units of M, or *None*.
+            When given, shifts the internal ``orbphase`` so that
+            ``orbphase(t_ref) = 0``, matching NRSur7dq4's
+            ``dynamics_sur(t_ref=...)`` convention.  When *None*
+            (default), ``orbphase(t[0]) = 0`` — the current behaviour.
+            ``t_ref=None`` and ``t_ref=t_native[0]`` differ only by
+            spline-interpolation round-off.
 
         Returns
         -------
@@ -362,10 +401,16 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         )  # (4, T)
 
         # 5. Integrate omega → orbital phase via precomputed linear operator
-        #    orbphase[i] = integral of omega from t[0] to t[i]
-        orbphase = (
-            omega.astype(jnp.float64) @ self.phase_matrix.T
-        ).astype(jnp.float32)  # (T,)
+        #    orbphase[i] = integral of omega from t[0] to t[i].
+        #    When t_ref is given, shift so orbphase(t_ref) = 0 to match
+        #    NRSur7dq4's dynamics_sur(t_ref=...) convention.  The shift
+        #    enters the Wigner-D rotation below as a per-mode e^{-imδ}.
+        orbphase64 = omega.astype(jnp.float64) @ self.phase_matrix.T
+        if t_ref is not None:
+            orbphase64 = _shift_orbphase_to_tref(
+                orbphase64, self.t_native, t_ref,
+            )
+        orbphase = orbphase64.astype(jnp.float32)  # (T,)
 
         # 6. Co-orbital modes → (21, T) complex
         h_parts = []
@@ -413,6 +458,7 @@ def generate_waveform(
     f_low: float | None = None,
     inclination: float | Array = 0.0,
     phi_ref: float | Array = 0.0,
+    t_ref: float | Array | None = None,
 ) -> tuple[np.ndarray, Array, Array]:
     """Generate a waveform in physical (SI) units.
 
@@ -515,7 +561,7 @@ def generate_waveform(
     t_out_M = jnp.arange(t_start_M, t_end_M, dt_M)
 
     # Evaluate dimensionless strain
-    hp_dim, hc_dim = model(t_out_M, params, inclination, phi_ref)
+    hp_dim, hc_dim = model(t_out_M, params, inclination, phi_ref, t_ref=t_ref)
 
     # Physical time array in seconds (merger near t ≈ 0)
     times_s = np.asarray(t_out_M) * t_scale
@@ -616,13 +662,14 @@ class NRSur7dq4NNModel(eqx.Module):
     def get_dynamics(
         self,
         params: Float[Array, "7"],
+        t_ref: float | Array | None = None,
     ) -> dict:
         """Compute spin trajectories and orbital frequency on the native grid.
 
         Delegates to :meth:`NRSur7dq4NNModelGeometric.get_dynamics`.
         See that method for full documentation.
         """
-        return self._inner.get_dynamics(params)
+        return self._inner.get_dynamics(params, t_ref=t_ref)
 
     # ── Forward pass ──────────────────────────────────────────────────────
 
@@ -631,6 +678,7 @@ class NRSur7dq4NNModel(eqx.Module):
         params: Float[Array, "7"],
         inclination: float | Array = 0.0,
         phi_ref: float | Array = 0.0,
+        t_ref: float | Array | None = None,
     ) -> tuple[Array, Array]:
         """Evaluate the waveform in physical strain units.
 
@@ -639,11 +687,17 @@ class NRSur7dq4NNModel(eqx.Module):
         params : (7,) array [q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz].
         inclination : inclination angle in radians (default 0 = face-on).
         phi_ref : reference azimuthal angle in radians (default 0).
+        t_ref : reference time in units of M, or *None*.
+            When given, shifts the internal ``orbphase`` so that
+            ``orbphase(t_ref) = 0``, matching NRSur7dq4's
+            ``dynamics_sur(t_ref=...)`` convention.
 
         Returns
         -------
         hp, hc : (N,) float32 — plus/cross polarizations in physical strain,
             sampled at the times given by :attr:`times_s`.
         """
-        hp_dim, hc_dim = self._inner(self.t_out_M, params, inclination, phi_ref)
+        hp_dim, hc_dim = self._inner(
+            self.t_out_M, params, inclination, phi_ref, t_ref=t_ref,
+        )
         return hp_dim * self.amp_scale, hc_dim * self.amp_scale
