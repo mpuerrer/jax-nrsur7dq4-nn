@@ -82,12 +82,14 @@ class JAXGravitationalWaveTransient:
         sampling_frequency: float,
         tukey_alpha: float = 0.1,
         post_merger: float = 2.0,
+        reference_frequency: float = 20.0,
     ):
         self.geometric_model = geometric_model
         self.duration = float(duration)
         self.sampling_frequency = float(sampling_frequency)
         self.tukey_alpha = float(tukey_alpha)
         self.post_merger = float(post_merger)
+        self.reference_frequency = float(reference_frequency)
 
         # Shared grid: surrogate peak (t_M=0) lands at t=0 with `post_merger`
         # seconds of room after it, matching bilby_source.py.
@@ -153,6 +155,7 @@ class JAXGravitationalWaveTransient:
         geometric_model: NRSur7dq4NNModelGeometric | None = None,
         tukey_alpha: float = 0.1,
         post_merger: float = 2.0,
+        reference_frequency: float = 20.0,
     ):
         """Construct from a bilby ``InterferometerList``.
 
@@ -191,6 +194,7 @@ class JAXGravitationalWaveTransient:
             sampling_frequency=sampling_frequency,
             tukey_alpha=tukey_alpha,
             post_merger=post_merger,
+            reference_frequency=reference_frequency,
         )
 
     def _generate_fd_waveform(
@@ -208,6 +212,8 @@ class JAXGravitationalWaveTransient:
         phi_ref: Float[Array, ""],
     ) -> tuple[Float[Array, "F"], Float[Array, "F"]]:
         """Generate FD waveform with same conditioning as bilby_source."""
+        from jax_nrsur7dq4_nn.fref import _omega_to_tref
+
         sur_params = jnp.array([q, s1x, s1y, s1z, s2x, s2y, s2z])
         M_total_sec = M_total * _MTSUN_SI
 
@@ -215,8 +221,15 @@ class JAXGravitationalWaveTransient:
         valid_mask = (t_M >= self._t_native_min) & (t_M <= self._t_native_max)
         t_M_eval = jnp.clip(t_M, self._t_native_min, self._t_native_max)
 
+        # Convert reference_frequency → t_ref in units of M (matches
+        # LAL/gwsurrogate's fM_ref → t_ref convention).
+        omega_ref = jnp.pi * self.reference_frequency * M_total_sec
+        dyn = self.geometric_model.get_dynamics(sur_params)
+        t_ref_M = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
+
         hp_dim, hc_dim = self.geometric_model(
             t_M_eval, sur_params, inclination=iota, phi_ref=phi_ref,
+            t_ref=t_ref_M,
         )
 
         amp = M_total_sec * _C_SI / (d_L * _MPC_SI)
@@ -317,6 +330,8 @@ class JAXGravitationalWaveTransient:
         [q, s1x, s1y, s1z, s2x, s2y, s2z, M_total, d_L, iota, phi_ref,
          ra, dec, psi, t_geo, gmst].
         """
+        from jax_nrsur7dq4_nn.fref import _omega_to_tref
+
         # Capture all ifo data as closed-over constants
         ifo_names = self.ifo_names
         d_f_list = [self._d_f[n] for n in ifo_names]
@@ -334,6 +349,11 @@ class JAXGravitationalWaveTransient:
         dt_val = self._dt
         t_native_min = self._t_native_min
         t_native_max = self._t_native_max
+        reference_frequency = self.reference_frequency
+        # Fixed, conservative inspiral cutoff for JIT-compatible omega→t_ref
+        # inversion. Min observed n_safe across random draws was 185; 180
+        # leaves headroom and avoids the numpy path in _safe_inspiral_range.
+        n_safe = 180
         n_ifos = len(ifo_names)
 
         def _single_ll(params):
@@ -357,8 +377,17 @@ class JAXGravitationalWaveTransient:
             valid_mask = (t_M >= t_native_min) & (t_M <= t_native_max)
             t_M_eval = jnp.clip(t_M, t_native_min, t_native_max)
 
+            # Compute t_ref in units of M from the reference frequency to
+            # match NRSur7dq4/LAL's orbphase-zero-at-t_ref convention.
+            omega_ref = jnp.pi * reference_frequency * M_total_sec
+            dyn = model.get_dynamics(sur_params)
+            t_ref_M = _omega_to_tref(
+                dyn["t_native"], dyn["omega"], omega_ref, n_safe=n_safe,
+            )
+
             hp_dim, hc_dim = model(
                 t_M_eval, sur_params, inclination=iota, phi_ref=phi_ref,
+                t_ref=t_ref_M,
             )
 
             amp = M_total_sec * _C_SI / (d_L * _MPC_SI)

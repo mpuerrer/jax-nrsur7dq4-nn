@@ -11,6 +11,13 @@ so the two paths agree by construction.
 
 Spins are defined at the starting frequency of the waveform (the NRSur7dq4
 convention).  No reference-frequency spin mapping is applied.
+
+The surrogate is evaluated with ``t_ref`` set to the time at which
+``omega = π * reference_frequency * M_total_sec`` — matching the
+``dynamics_sur(t_ref=...)`` convention used by gwsurrogate/LAL when
+``fM_ref`` is passed.  This removes the parameter-dependent orbital-phase
+offset that would otherwise appear per mode (``e^{-imδ}``) between the
+JAX NN output and LAL's NRSur7dq4 generator.
 """
 
 from __future__ import annotations
@@ -207,8 +214,18 @@ def nrsur7dq4_nn_frequency_domain(
     valid_mask = (t_M_jax >= t_native_min) & (t_M_jax <= t_native_max)
     t_M_eval = jnp.clip(t_M_jax, t_native_min, t_native_max)
 
+    # Convert reference_frequency → t_ref in units of M by inverting the
+    # surrogate's omega(t).  This matches LAL/gwsurrogate's fM_ref → t_ref
+    # path so orbphase(t_ref) = 0 for the JAX evaluation too.
+    from jax_nrsur7dq4_nn.fref import _omega_to_tref
+
+    omega_ref = np.pi * f_ref * M_total_sec   # orbital freq in 1/M
+    dyn = geometric_model.get_dynamics(sur_params)
+    t_ref_M = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
+
     hp_dim, hc_dim = geometric_model(
         t_M_eval, sur_params, inclination=iota, phi_ref=phase,
+        t_ref=t_ref_M,
     )
 
     # ── 3. Physical amplitude scaling + mask + window ────────────────────
