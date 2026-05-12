@@ -19,10 +19,11 @@ in :mod:`jax_nrsur7dq4_nn.fref` to remap
 ``(s1, s2)_at_fref → (s1, s2)_at_t[0]`` before evaluating the NN, matching
 ``gwsurrogate.LoadSurrogate(...).__call__(f_ref=...)``.
 
-After the remap, the surrogate is additionally evaluated with ``t_ref``
-set to the time at which ``omega = π * reference_frequency * M_total_sec``
-so that ``orbphase(t_ref) = 0`` — matching the ``dynamics_sur(t_ref=...)``
-convention used by gwsurrogate/LAL.
+The same remap also returns the reference time fixed by the requested
+spins-at-``reference_frequency`` state. The surrogate is evaluated with that
+``t_ref`` so that ``orbphase(t_ref) = 0`` and the frame is anchored there —
+matching the ``dynamics_sur(omega_ref=...)`` convention used by
+gwsurrogate/LAL.
 """
 
 from __future__ import annotations
@@ -208,7 +209,7 @@ def nrsur7dq4_nn_frequency_domain(
     # but the NN is trained with spins at the start of its native time grid.
     # Run the JAX Newton solver to find the spin input parameters that the
     # NN must take to produce the requested spins at t_ref = t(omega_ref).
-    from jax_nrsur7dq4_nn.fref import find_input_spins_at_fref_Hz, _omega_to_tref
+    from jax_nrsur7dq4_nn.fref import find_input_spins_at_fref_Hz
 
     chiA_at_fref = np.array([s1x, s1y, s1z])
     chiB_at_fref = np.array([s2x, s2y, s2z])
@@ -232,12 +233,11 @@ def nrsur7dq4_nn_frequency_domain(
     valid_mask = (t_M_jax >= t_native_min) & (t_M_jax <= t_native_max)
     t_M_eval = jnp.clip(t_M_jax, t_native_min, t_native_max)
 
-    # Convert reference_frequency → t_ref in units of M by inverting the
-    # surrogate's omega(t).  This makes orbphase(t_ref) = 0, matching
-    # LAL/gwsurrogate's fM_ref → t_ref convention.
-    omega_ref = np.pi * f_ref * M_total_sec   # orbital freq in 1/M
-    dyn = geometric_model.get_dynamics(sur_params)
-    t_ref_M = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
+    # Reuse the reference time computed by the spin remap.  gwsurrogate fixes
+    # t_ref from the requested spins-at-f_ref state, then evolves from that
+    # epoch. Recomputing t_ref from the solved t[0] NN parameters shifts the
+    # phase by a small but coherent amount.
+    t_ref_M = _remap_info["t_ref"]
 
     hp_dim, hc_dim = geometric_model(
         t_M_eval, sur_params, inclination=iota, phi_ref=phase,

@@ -200,7 +200,7 @@ class TestLikelihoodAgreement:
         # bypass-of-convert_bilby_samples still feeds the right convention.
         q = p["mass_1"] / p["mass_2"]
         M_total = p["mass_1"] + p["mass_2"]
-        params_remap, _ = find_input_spins_at_fref_Hz(
+        params_remap, remap_info = find_input_spins_at_fref_Hz(
             bilby_setup["geo_model"], float(q),
             np.array([s1x, s1y, s1z]),
             np.array([s2x, s2y, s2z]),
@@ -221,6 +221,7 @@ class TestLikelihoodAgreement:
             p["ra"], p["dec"], p["psi"],
             p["geocent_time"] - start_time,
             gmst,
+            remap_info["t_ref"],
         ], dtype=jnp.float64)
 
     def test_noise_log_likelihood(self, bilby_setup):

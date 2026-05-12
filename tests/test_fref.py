@@ -19,6 +19,7 @@ from jax_nrsur7dq4_nn.fref import (
     find_input_spins_at_fref_Hz,
     find_input_spins_at_tref,
     _omega_to_tref,
+    _omega_to_tref_linear,
     _spins_at_time,
     MTSUN_SI,
 )
@@ -185,6 +186,7 @@ class TestFindInputSpinsAtFref:
 
         params_recovered, info = find_input_spins_at_fref(
             model, Q_PREC, chiA_ref, chiB_ref, float(f_ref), verbose=False,
+            t_ref_strategy="candidate",
         )
 
         assert info["converged"], f"Did not converge: {info}"
@@ -206,6 +208,7 @@ class TestFindInputSpinsAtFref:
 
         params_recovered, info = find_input_spins_at_fref(
             model, Q_PREC, chiA_ref, chiB_ref, float(f_ref),
+            t_ref_strategy="candidate",
         )
         assert info["converged"]
 
@@ -219,6 +222,38 @@ class TestFindInputSpinsAtFref:
         rel_err = diff / norm0
 
         assert rel_err < 1e-6, f"Relative waveform error = {rel_err:.2e}"
+
+    def test_reference_strategy_uses_target_spin_tref(self, model):
+        """Default f_ref behavior should freeze t_ref from the reference spins.
+
+        This matches gwsurrogate/LAL's convention: the supplied spins live at
+        the reference epoch, and that same state determines the omega-to-time
+        lookup before solving for the NN's t[0] spin inputs.
+        """
+        dyn = model.get_dynamics(PARAMS_PREC)
+        omega_ref = float(dyn["omega"][100])
+        f_ref = omega_ref / jnp.pi
+
+        t_ref = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
+        chiA_ref, chiB_ref = _spins_at_time(
+            dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref,
+        )
+
+        params_target = jnp.concatenate([
+            jnp.atleast_1d(jnp.float32(Q_PREC)), chiA_ref, chiB_ref,
+        ])
+        dyn_target = model.get_dynamics(params_target)
+        t_ref_expected = _omega_to_tref_linear(
+            dyn_target["t_native"], dyn_target["omega"], float(omega_ref),
+        )
+
+        _, info = find_input_spins_at_fref(
+            model, Q_PREC, chiA_ref, chiB_ref, float(f_ref),
+        )
+
+        assert info["t_ref_strategy"] == "reference"
+        assert info["t_ref_interpolation"] == "linear"
+        assert abs(info["t_ref"] - t_ref_expected) < 1e-10
 
 
 # ── Hz wrapper test ──────────────────────────────────────────────────────

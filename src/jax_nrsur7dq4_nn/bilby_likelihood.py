@@ -210,10 +210,9 @@ class JAXGravitationalWaveTransient:
         d_L: Float[Array, ""],
         iota: Float[Array, ""],
         phi_ref: Float[Array, ""],
+        t_ref_M: Float[Array, ""] | None = None,
     ) -> tuple[Float[Array, "F"], Float[Array, "F"]]:
         """Generate FD waveform with same conditioning as bilby_source."""
-        from jax_nrsur7dq4_nn.fref import _omega_to_tref
-
         sur_params = jnp.array([q, s1x, s1y, s1z, s2x, s2y, s2z])
         M_total_sec = M_total * _MTSUN_SI
 
@@ -221,11 +220,15 @@ class JAXGravitationalWaveTransient:
         valid_mask = (t_M >= self._t_native_min) & (t_M <= self._t_native_max)
         t_M_eval = jnp.clip(t_M, self._t_native_min, self._t_native_max)
 
-        # Convert reference_frequency → t_ref in units of M (matches
-        # LAL/gwsurrogate's fM_ref → t_ref convention).
-        omega_ref = jnp.pi * self.reference_frequency * M_total_sec
-        dyn = self.geometric_model.get_dynamics(sur_params)
-        t_ref_M = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
+        if t_ref_M is None:
+            from jax_nrsur7dq4_nn.fref import _omega_to_tref
+
+            # Backward-compatible fallback for older 16-column parameter
+            # arrays. New converted arrays carry the gwsurrogate-compatible
+            # t_ref computed during the spin remap.
+            omega_ref = jnp.pi * self.reference_frequency * M_total_sec
+            dyn = self.geometric_model.get_dynamics(sur_params)
+            t_ref_M = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
 
         hp_dim, hc_dim = self.geometric_model(
             t_M_eval, sur_params, inclination=iota, phi_ref=phi_ref,
@@ -260,15 +263,15 @@ class JAXGravitationalWaveTransient:
 
     def single_log_likelihood(
         self,
-        params: Float[Array, "15"],
+        params: Float[Array, "N"],
     ) -> Float[Array, ""]:
         """Compute log-likelihood for a single parameter set.
 
         Parameters
         ----------
-        params : (15,) array
+        params : (16 or 17,) array
             [q, s1x, s1y, s1z, s2x, s2y, s2z, M_total, d_L, iota, phi_ref,
-             ra, dec, psi, t_geo]
+             ra, dec, psi, t_geo, (gmst), (t_ref_M)]
 
             Where t_geo = geocent_time relative to segment start, i.e.
             ``geocent_time - start_time`` (to avoid float64 precision loss
@@ -287,9 +290,14 @@ class JAXGravitationalWaveTransient:
         dec = params[12]
         psi = params[13]
         t_geo = params[14]
+        if params.shape[0] <= 15:
+            raise ValueError("params must include gmst at index 15.")
+        gmst = params[15]
+        t_ref_M = params[16] if params.shape[0] > 16 else None
 
         hp_f_fft, hc_f_fft = self._generate_fd_waveform(
             q, s1x, s1y, s1z, s2x, s2y, s2z, M_total, d_L, iota, phi_ref,
+            t_ref_M=t_ref_M,
         )
 
         log_l_ratio = 0.0
@@ -298,7 +306,6 @@ class JAXGravitationalWaveTransient:
                 hp_f_fft, hc_f_fft, self._freqs[name],
             )
 
-            gmst = params[15] if params.shape[0] > 15 else self._gmst_placeholder
             f_plus, f_cross = antenna_response_plus_cross(
                 self._detector_tensors[name], ra, dec, gmst, psi,
             )
@@ -326,9 +333,9 @@ class JAXGravitationalWaveTransient:
     def _make_single_ll_fn(self):
         """Build a JIT-compiled single-sample log-likelihood function.
 
-        Returns a function ``f(params) -> scalar`` where params is (16,):
+        Returns a function ``f(params) -> scalar`` where params is (16,) or (17,):
         [q, s1x, s1y, s1z, s2x, s2y, s2z, M_total, d_L, iota, phi_ref,
-         ra, dec, psi, t_geo, gmst].
+         ra, dec, psi, t_geo, gmst, (t_ref_M)].
         """
         from jax_nrsur7dq4_nn.fref import _omega_to_tref
 
@@ -369,6 +376,7 @@ class JAXGravitationalWaveTransient:
             psi = params[13]
             t_geo = params[14]
             gmst = params[15]
+            t_ref_from_params = params[16] if params.shape[0] > 16 else None
 
             sur_params = jnp.array([q, s1x, s1y, s1z, s2x, s2y, s2z])
             M_total_sec = M_total * _MTSUN_SI
@@ -377,13 +385,15 @@ class JAXGravitationalWaveTransient:
             valid_mask = (t_M >= t_native_min) & (t_M <= t_native_max)
             t_M_eval = jnp.clip(t_M, t_native_min, t_native_max)
 
-            # Compute t_ref in units of M from the reference frequency to
-            # match NRSur7dq4/LAL's orbphase-zero-at-t_ref convention.
-            omega_ref = jnp.pi * reference_frequency * M_total_sec
-            dyn = model.get_dynamics(sur_params)
-            t_ref_M = _omega_to_tref(
-                dyn["t_native"], dyn["omega"], omega_ref, n_safe=n_safe,
-            )
+            if t_ref_from_params is None:
+                # Backward-compatible fallback for older 16-column arrays.
+                omega_ref = jnp.pi * reference_frequency * M_total_sec
+                dyn = model.get_dynamics(sur_params)
+                t_ref_M = _omega_to_tref(
+                    dyn["t_native"], dyn["omega"], omega_ref, n_safe=n_safe,
+                )
+            else:
+                t_ref_M = t_ref_from_params
 
             hp_dim, hc_dim = model(
                 t_M_eval, sur_params, inclination=iota, phi_ref=phi_ref,
@@ -446,7 +456,8 @@ class JAXGravitationalWaveTransient:
         Returns
         -------
         fn : callable
-            ``fn(params_batch)`` where params_batch is ``(n_samples, 16)``.
+            ``fn(params_batch)`` where params_batch is ``(n_samples, 16)``
+            or ``(n_samples, 17)``.
             Returns ``(n_samples,)`` log-likelihood array.
         """
         single_ll = self._make_single_ll_fn()
@@ -502,10 +513,12 @@ class JAXGravitationalWaveTransient:
 
         Returns
         -------
-        params : (n_samples, 16) float64 ndarray
+        params : (n_samples, 16 or 17) float64 ndarray
             Columns: [q, s1x, s1y, s1z, s2x, s2y, s2z, M_total, d_L, iota,
-            phi_ref, ra, dec, psi, t_geo, gmst]. The spin components are
-            values at t[0] when ``remap_spins_to_t0`` is True.
+            phi_ref, ra, dec, psi, t_geo, gmst, (t_ref_M)]. The spin
+            components are values at t[0] when ``remap_spins_to_t0`` is True.
+            In that case ``t_ref_M`` is appended so the likelihood uses the
+            same gwsurrogate-compatible reference time as the spin remap.
         """
         from bilby.gw.conversion import bilby_to_lalsimulation_spins
         from bilby_cython.time import greenwich_mean_sidereal_time
@@ -531,6 +544,7 @@ class JAXGravitationalWaveTransient:
         s2x_arr = np.empty(n)
         s2y_arr = np.empty(n)
         s2z_arr = np.empty(n)
+        t_ref_arr = np.empty(n)
 
         for i in range(n):
             iota_arr[i], s1x_arr[i], s1y_arr[i], s1z_arr[i], s2x_arr[i], s2y_arr[i], s2z_arr[i] = (
@@ -558,7 +572,7 @@ class JAXGravitationalWaveTransient:
             for i in range(n):
                 chiA = np.array([s1x_arr[i], s1y_arr[i], s1z_arr[i]])
                 chiB = np.array([s2x_arr[i], s2y_arr[i], s2z_arr[i]])
-                params_remap, _ = find_input_spins_at_fref_Hz(
+                params_remap, remap_info = find_input_spins_at_fref_Hz(
                     geometric_model, float(q[i]), chiA, chiB,
                     f_ref_Hz=reference_frequency,
                     M_total_Msun=float(M_total[i]),
@@ -569,6 +583,7 @@ class JAXGravitationalWaveTransient:
                 s2x_arr[i] = float(params_remap[4])
                 s2y_arr[i] = float(params_remap[5])
                 s2z_arr[i] = float(params_remap[6])
+                t_ref_arr[i] = float(remap_info["t_ref"])
 
         geocent_time = df["geocent_time"].values
         t_geo = geocent_time - ifo_start_time
@@ -577,7 +592,7 @@ class JAXGravitationalWaveTransient:
             greenwich_mean_sidereal_time(float(t)) for t in geocent_time
         ])
 
-        params = np.column_stack([
+        columns = [
             q,
             s1x_arr, s1y_arr, s1z_arr,
             s2x_arr, s2y_arr, s2z_arr,
@@ -590,6 +605,10 @@ class JAXGravitationalWaveTransient:
             df["psi"].values,
             t_geo,
             gmst,
-        ])
+        ]
+        if remap_spins_to_t0:
+            columns.append(t_ref_arr)
+
+        params = np.column_stack(columns)
 
         return params.astype(np.float64)

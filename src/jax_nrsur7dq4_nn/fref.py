@@ -114,6 +114,50 @@ def _omega_to_tref(
     return t_ref[0]
 
 
+def _omega_to_tref_linear(
+    t_native: Array,
+    omega: Array,
+    omega_ref: float,
+    n_safe: int | None = None,
+) -> float:
+    """Invert omega(t) with gwsurrogate/LAL-style linear interpolation.
+
+    gwsurrogate's NRSur7dq4 dynamics code finds the first full time node whose
+    orbital frequency exceeds ``omega_ref`` and then linearly interpolates in
+    ``(omega, t)`` between that node and the preceding one.  Use this for the
+    reference-frequency convention where ``t_ref`` is fixed by the requested
+    reference-spin state rather than by the solved NN input spins.
+    """
+    if n_safe is None:
+        n_safe, _ = _safe_inspiral_range(omega)
+
+    t_np = np.asarray(t_native[:n_safe], dtype=np.float64)
+    omega_np = np.asarray(omega[:n_safe], dtype=np.float64)
+    omega_ref_f = float(omega_ref)
+
+    above = np.where(omega_np > omega_ref_f)[0]
+    if len(above) == 0:
+        raise ValueError(
+            f"omega_ref={omega_ref_f:.6f} is above the sampled inspiral range."
+        )
+
+    i_hi = int(above[0])
+    if i_hi == 0:
+        return float(t_np[0])
+    i_lo = i_hi - 1
+
+    omega_lo = float(omega_np[i_lo])
+    omega_hi = float(omega_np[i_hi])
+    if omega_hi == omega_lo:
+        return float(t_np[i_lo])
+
+    return float(
+        (t_np[i_lo] * (omega_hi - omega_ref_f)
+         + t_np[i_hi] * (omega_ref_f - omega_lo))
+        / (omega_hi - omega_lo)
+    )
+
+
 def _spins_at_time(
     t_native: Array,
     chiA: Array,
@@ -372,6 +416,8 @@ def find_input_spins_at_fref(
     max_iter: int = 20,
     tol: float = 1e-6,
     verbose: bool = False,
+    t_ref_strategy: str = "reference",
+    t_ref_interpolation: str = "linear",
 ) -> tuple[Array, dict]:
     """Find model input parameters for spins specified at a GW reference frequency.
 
@@ -387,6 +433,16 @@ def find_input_spins_at_fref(
     max_iter    : maximum Newton iterations (default 20).
     tol         : convergence tolerance on ||residual|| (default 1e-8).
     verbose     : print iteration diagnostics.
+    t_ref_strategy : {"reference", "candidate"}
+        How to determine the reference time used by the spin remap.
+        ``"reference"`` (default) matches gwsurrogate/LAL NRSur7dq4:
+        compute ``t_ref`` once from the requested spins-at-``f_ref`` state,
+        then solve for NN input spins at that fixed time. ``"candidate"``
+        preserves the older internal round-trip behavior where ``t_ref`` is
+        recomputed from each candidate NN input spin vector during Newton.
+    t_ref_interpolation : {"linear", "spline"}
+        Interpolation used for the fixed ``"reference"`` strategy.
+        ``"linear"`` matches gwsurrogate's omega-to-time lookup.
 
     Returns
     -------
@@ -410,15 +466,34 @@ def find_input_spins_at_fref(
     dyn0 = model.get_dynamics(init_params)
     _validate_omega_ref(float(omega_ref), dyn0["omega"])
 
-    # Precompute inspiral cutoff index from concrete omega values.
-    # This is a structural constant — it must not be recomputed inside
-    # the traced residual function (JAX tracers are not convertible to
-    # NumPy arrays).
+    if t_ref_strategy not in {"reference", "candidate"}:
+        raise ValueError(
+            "t_ref_strategy must be either 'reference' or 'candidate', "
+            f"got {t_ref_strategy!r}."
+        )
+    if t_ref_interpolation not in {"linear", "spline"}:
+        raise ValueError(
+            "t_ref_interpolation must be either 'linear' or 'spline', "
+            f"got {t_ref_interpolation!r}."
+        )
+
+    # Precompute inspiral cutoff index from concrete omega values. For the
+    # candidate strategy this is a structural constant — it must not be
+    # recomputed inside the traced residual function (JAX tracers are not
+    # convertible to NumPy arrays).
     n_safe, _ = _safe_inspiral_range(dyn0["omega"])
 
-    # Warn if close to merger
-    t_ref_init = _omega_to_tref(dyn0["t_native"], dyn0["omega"], omega_ref,
-                                n_safe=n_safe)
+    if t_ref_interpolation == "linear":
+        t_ref_init = jnp.float64(
+            _omega_to_tref_linear(
+                dyn0["t_native"], dyn0["omega"], float(omega_ref), n_safe=n_safe,
+            )
+        )
+    else:
+        t_ref_init = _omega_to_tref(
+            dyn0["t_native"], dyn0["omega"], omega_ref, n_safe=n_safe,
+        )
+
     if float(t_ref_init) > -50.0:
         warnings.warn(
             f"Reference frequency corresponds to t_ref/M = {float(t_ref_init):.1f}, "
@@ -426,27 +501,51 @@ def find_input_spins_at_fref(
             stacklevel=2,
         )
 
-    def residual_fn(chi_6):
-        params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_6.astype(jnp.float32)])
-        dyn = model.get_dynamics(params)
-        t_ref = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref,
-                               n_safe=n_safe)
-        chiA_ref, chiB_ref = _spins_at_time(
-            dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref,
-        )
-        return jnp.concatenate([chiA_ref, chiB_ref]) - chi_target
+    if t_ref_strategy == "reference":
+        t_ref_fixed = t_ref_init
+
+        def residual_fn(chi_6):
+            params = jnp.concatenate(
+                [jnp.atleast_1d(q_arr), chi_6.astype(jnp.float32)]
+            )
+            dyn = model.get_dynamics(params)
+            chiA_ref, chiB_ref = _spins_at_time(
+                dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref_fixed,
+            )
+            return jnp.concatenate([chiA_ref, chiB_ref]) - chi_target
+
+    else:
+
+        def residual_fn(chi_6):
+            params = jnp.concatenate(
+                [jnp.atleast_1d(q_arr), chi_6.astype(jnp.float32)]
+            )
+            dyn = model.get_dynamics(params)
+            t_ref = _omega_to_tref(
+                dyn["t_native"], dyn["omega"], omega_ref, n_safe=n_safe,
+            )
+            chiA_ref, chiB_ref = _spins_at_time(
+                dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref,
+            )
+            return jnp.concatenate([chiA_ref, chiB_ref]) - chi_target
 
     chi_init = chi_target.astype(jnp.float64)
     chi_sol, info = _solve_newton(residual_fn, chi_init, max_iter, tol, verbose)
 
-    # Compute final t_ref for the solution
-    final_params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_sol])
-    dyn_final = model.get_dynamics(final_params)
-    t_ref_final = _omega_to_tref(dyn_final["t_native"], dyn_final["omega"],
-                                 omega_ref, n_safe=n_safe)
+    if t_ref_strategy == "reference":
+        t_ref_final = t_ref_init
+    else:
+        # Compute final t_ref for the solution.
+        final_params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_sol])
+        dyn_final = model.get_dynamics(final_params)
+        t_ref_final = _omega_to_tref(
+            dyn_final["t_native"], dyn_final["omega"], omega_ref, n_safe=n_safe,
+        )
 
     info["t_ref"] = float(t_ref_final)
     info["omega_ref"] = float(omega_ref)
+    info["t_ref_strategy"] = t_ref_strategy
+    info["t_ref_interpolation"] = t_ref_interpolation
     params_out = jnp.concatenate([jnp.atleast_1d(q_arr), chi_sol])
     return params_out, info
 
