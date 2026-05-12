@@ -78,6 +78,61 @@ def _shift_orbphase_to_tref(
     return orbphase64 - phi_at_tref
 
 
+def _shift_quat_to_tref(
+    quat: Float[Array, "4 T"],
+    t_native: Float[Array, " T"],
+    t_ref: float | Array,
+) -> Float[Array, "4 T"]:
+    """Apply ``q_new(t) = q(t_ref)⁻¹ ⊗ q(t)`` so ``q_new(t_ref) = identity``.
+
+    Matches NRSur7dq4's ``dynamics_sur(t_ref=...)`` convention, which
+    initialises the integrator with ``q(t_ref) = [1, 0, 0, 0]``.  Our NN
+    produces ``q(t)`` in a frame anchored at ``t[0] = identity``; when the
+    caller specifies a ``t_ref``, the inertial frame expected downstream is
+    anchored at ``t_ref`` instead.  For precessing systems these two frames
+    differ by a rigid rotation ``q(t_ref)⁻¹`` — applying it from the left
+    realigns every Cayley-Klein rotation so the inertial modes come out in
+    the ``t_ref``-aligned frame.
+    """
+    # Normalise (per-column).  All of this happens in float64 to keep the
+    # frame rotation as close to a no-op as possible for non-precessing
+    # configurations where the NN's quaternion is already ~identity with
+    # ~1e-4 float32 residuals.
+    quat64 = quat.astype(jnp.float64)
+    norm = jnp.sqrt(jnp.sum(quat64 * quat64, axis=0, keepdims=True))
+    quat_n = quat64 / jnp.maximum(norm, 1e-12)
+
+    # Spline-interpolate each component at t_ref (float64)
+    t_ref_arr = jnp.atleast_1d(jnp.asarray(t_ref, dtype=jnp.float64))
+    q_ref_parts = []
+    for i in range(4):
+        yi = quat_n[i]
+        c = _build_spline_coeffs(t_native, yi)
+        q_ref_parts.append(_eval_spline(t_ref_arr, t_native, yi, c)[0])
+    q_ref = jnp.stack(q_ref_parts)
+    q_ref = q_ref / jnp.maximum(jnp.linalg.norm(q_ref), 1e-12)
+
+    # Unit-quaternion inverse = conjugate: (w, -x, -y, -z)
+    w1 = q_ref[0]
+    x1 = -q_ref[1]
+    y1 = -q_ref[2]
+    z1 = -q_ref[3]
+
+    # Hamilton product: q_new = q_ref⁻¹ ⊗ q(t), broadcast over T.
+    # Left-multiplication is the correct frame-change direction: if q(t)
+    # represents the rotation from the co-precessing frame to the NN's
+    # inertial frame (anchored at t[0]), pre-composing with q(t_ref)⁻¹
+    # produces the rotation to a new inertial frame aligned with the
+    # co-precessing frame at t_ref, i.e. q_new(t_ref) = I as required by
+    # NRSur7dq4's dynamics_sur(t_ref=...).
+    w2, x2, y2, z2 = quat64[0], quat64[1], quat64[2], quat64[3]
+    w = w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2
+    x = w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2
+    y = w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2
+    z = w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2
+    return jnp.stack([w, x, y, z], axis=0).astype(quat.dtype)
+
+
 # ── Sub-module types ──────────────────────────────────────────────────────
 
 class PieceMLPWeights(eqx.Module):
@@ -337,6 +392,7 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         inclination: float | Array = 0.0,
         phi_ref: float | Array = 0.0,
         t_ref: float | Array | None = None,
+        anchor_frame_at_tref: bool = False,
     ) -> tuple[Array, Array]:
         """Evaluate the waveform surrogate.
 
@@ -354,6 +410,17 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
             (default), ``orbphase(t[0]) = 0`` — the current behaviour.
             ``t_ref=None`` and ``t_ref=t_native[0]`` differ only by
             spline-interpolation round-off.
+        anchor_frame_at_tref : bool, optional
+            If True (requires ``t_ref is not None``), also rotates the
+            quaternion trajectory so that ``q(t_ref) = identity`` — matching
+            NRSur7dq4's full ``dynamics_sur(t_ref=...)`` inertial-frame
+            convention.  When the caller supplies spin inputs interpreted
+            at ``reference_frequency`` (via a Newton remap; see
+            :mod:`jax_nrsur7dq4_nn.fref`) this flag is required for the
+            resulting waveform to agree with ``gwsurrogate(f_ref=...)``
+            for strongly precessing systems.  Default False to preserve
+            the frame convention of callers that pass ``params`` as spins
+            at ``t[0]``.
 
         Returns
         -------
@@ -399,12 +466,16 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
             self.quat.output_mean, self.quat.output_std,
             self.quat.n_channels, self.quat.n_time,
         )  # (4, T)
+        if t_ref is not None and anchor_frame_at_tref:
+            quat_out = _shift_quat_to_tref(quat_out, self.t_native, t_ref)
 
         # 5. Integrate omega → orbital phase via precomputed linear operator
         #    orbphase[i] = integral of omega from t[0] to t[i].
-        #    When t_ref is given, shift so orbphase(t_ref) = 0 to match
-        #    NRSur7dq4's dynamics_sur(t_ref=...) convention.  The shift
-        #    enters the Wigner-D rotation below as a per-mode e^{-imδ}.
+        #    When t_ref is given, also match NRSur7dq4's dynamics_sur(t_ref=...)
+        #    convention, which initialises orbphase(t_ref)=0 AND
+        #    quat(t_ref)=identity.  The orbphase shift enters Wigner-D as
+        #    per-mode e^{-imδ}; the quaternion right-multiplication (gated by
+        #    anchor_frame_at_tref) is a rigid rotation of the inertial frame.
         orbphase64 = omega.astype(jnp.float64) @ self.phase_matrix.T
         if t_ref is not None:
             orbphase64 = _shift_orbphase_to_tref(

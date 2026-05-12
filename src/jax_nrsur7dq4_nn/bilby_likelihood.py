@@ -229,7 +229,7 @@ class JAXGravitationalWaveTransient:
 
         hp_dim, hc_dim = self.geometric_model(
             t_M_eval, sur_params, inclination=iota, phi_ref=phi_ref,
-            t_ref=t_ref_M,
+            t_ref=t_ref_M, anchor_frame_at_tref=True,
         )
 
         amp = M_total_sec * _C_SI / (d_L * _MPC_SI)
@@ -387,7 +387,7 @@ class JAXGravitationalWaveTransient:
 
             hp_dim, hc_dim = model(
                 t_M_eval, sur_params, inclination=iota, phi_ref=phi_ref,
-                t_ref=t_ref_M,
+                t_ref=t_ref_M, anchor_frame_at_tref=True,
             )
 
             amp = M_total_sec * _C_SI / (d_L * _MPC_SI)
@@ -471,6 +471,8 @@ class JAXGravitationalWaveTransient:
         posterior_df,
         ifo_start_time: float,
         reference_frequency: float = 20.0,
+        geometric_model: NRSur7dq4NNModelGeometric | None = None,
+        remap_spins_to_t0: bool = True,
     ) -> np.ndarray:
         """Convert a bilby posterior DataFrame to the parameter array expected
         by :meth:`single_log_likelihood` / :meth:`build_batched_log_likelihood`.
@@ -486,15 +488,30 @@ class JAXGravitationalWaveTransient:
             ``t_geo = geocent_time - ifo_start_time``.
         reference_frequency : float
             Reference frequency for spin conversion [Hz].
+        geometric_model : NRSur7dq4NNModelGeometric, optional
+            Required when ``remap_spins_to_t0 is True`` (default). Used to
+            run the Newton spin-remap from spins-at-``reference_frequency``
+            to spins-at-t[0] (the NN's training convention).
+        remap_spins_to_t0 : bool
+            If True (default), remap the Cartesian spins produced by
+            ``bilby_to_lalsimulation_spins`` from ``reference_frequency`` to
+            the start of the surrogate's native time grid. This matches the
+            interpretation used by ``gwsurrogate(f_ref=...)`` and LAL's
+            NRSur7dq4 generator, and is required for cross-pipeline agreement
+            on precessing systems.
 
         Returns
         -------
         params : (n_samples, 16) float64 ndarray
             Columns: [q, s1x, s1y, s1z, s2x, s2y, s2z, M_total, d_L, iota,
-            phi_ref, ra, dec, psi, t_geo, gmst].
+            phi_ref, ra, dec, psi, t_geo, gmst]. The spin components are
+            values at t[0] when ``remap_spins_to_t0`` is True.
         """
         from bilby.gw.conversion import bilby_to_lalsimulation_spins
         from bilby_cython.time import greenwich_mean_sidereal_time
+
+        if remap_spins_to_t0 and geometric_model is None:
+            geometric_model = NRSur7dq4NNModelGeometric()
 
         solar_mass_kg = 1.988409870698050731911960804878414216e30
 
@@ -531,6 +548,27 @@ class JAXGravitationalWaveTransient:
                     phase=df["phase"].values[i],
                 )
             )
+
+        # Spins from bilby_to_lalsimulation_spins are defined at
+        # ``reference_frequency``. The NN consumes spins at t[0] of its
+        # native grid, so remap each sample through the Newton solver.
+        if remap_spins_to_t0:
+            from jax_nrsur7dq4_nn.fref import find_input_spins_at_fref_Hz
+
+            for i in range(n):
+                chiA = np.array([s1x_arr[i], s1y_arr[i], s1z_arr[i]])
+                chiB = np.array([s2x_arr[i], s2y_arr[i], s2z_arr[i]])
+                params_remap, _ = find_input_spins_at_fref_Hz(
+                    geometric_model, float(q[i]), chiA, chiB,
+                    f_ref_Hz=reference_frequency,
+                    M_total_Msun=float(M_total[i]),
+                )
+                s1x_arr[i] = float(params_remap[1])
+                s1y_arr[i] = float(params_remap[2])
+                s1z_arr[i] = float(params_remap[3])
+                s2x_arr[i] = float(params_remap[4])
+                s2y_arr[i] = float(params_remap[5])
+                s2z_arr[i] = float(params_remap[6])
 
         geocent_time = df["geocent_time"].values
         t_geo = geocent_time - ifo_start_time

@@ -9,15 +9,20 @@ FFT'd, and returned as frequency-domain polarisations on bilby's
 :class:`~jax_nrsur7dq4_nn.bilby_likelihood.JAXGravitationalWaveTransient`
 so the two paths agree by construction.
 
-Spins are defined at the starting frequency of the waveform (the NRSur7dq4
-convention).  No reference-frequency spin mapping is applied.
+Spin-input convention: the ``a_1, tilt_1, ...`` bilby parameters give
+Cartesian spins ``(s1, s2)`` interpreted at ``reference_frequency`` — the
+standard LALSimulation / PE convention.  The JAX NN itself is trained with
+spins at the start of its native time grid (~-4300 M); these two references
+differ substantially for strongly-precessing systems because the spins
+precess over the inspiral.  We close the gap by running the Newton solver
+in :mod:`jax_nrsur7dq4_nn.fref` to remap
+``(s1, s2)_at_fref → (s1, s2)_at_t[0]`` before evaluating the NN, matching
+``gwsurrogate.LoadSurrogate(...).__call__(f_ref=...)``.
 
-The surrogate is evaluated with ``t_ref`` set to the time at which
-``omega = π * reference_frequency * M_total_sec`` — matching the
-``dynamics_sur(t_ref=...)`` convention used by gwsurrogate/LAL when
-``fM_ref`` is passed.  This removes the parameter-dependent orbital-phase
-offset that would otherwise appear per mode (``e^{-imδ}``) between the
-JAX NN output and LAL's NRSur7dq4 generator.
+After the remap, the surrogate is additionally evaluated with ``t_ref``
+set to the time at which ``omega = π * reference_frequency * M_total_sec``
+so that ``orbphase(t_ref) = 0`` — matching the ``dynamics_sur(t_ref=...)``
+convention used by gwsurrogate/LAL.
 """
 
 from __future__ import annotations
@@ -198,9 +203,22 @@ def nrsur7dq4_nn_frequency_domain(
     M_total = mass_1 + mass_2
     M_total_sec = M_total * _MTSUN_SI
 
-    sur_params = jnp.array([q, s1x, s1y, s1z, s2x, s2y, s2z], dtype=jnp.float64)
+    # ── 2. Remap spins: (s1, s2)_at_fref → (s1, s2)_at_t[0] ──────────────
+    # bilby supplies spins at reference_frequency (the LALSim convention),
+    # but the NN is trained with spins at the start of its native time grid.
+    # Run the JAX Newton solver to find the spin input parameters that the
+    # NN must take to produce the requested spins at t_ref = t(omega_ref).
+    from jax_nrsur7dq4_nn.fref import find_input_spins_at_fref_Hz, _omega_to_tref
 
-    # ── 2. Build time grid and evaluate surrogate ────────────────────────
+    chiA_at_fref = np.array([s1x, s1y, s1z])
+    chiB_at_fref = np.array([s2x, s2y, s2z])
+    sur_params_remap, _remap_info = find_input_spins_at_fref_Hz(
+        geometric_model, q, chiA_at_fref, chiB_at_fref,
+        f_ref_Hz=f_ref, M_total_Msun=M_total,
+    )
+    sur_params = jnp.asarray(sur_params_remap, dtype=jnp.float64)
+
+    # ── 3. Build time grid and evaluate surrogate ────────────────────────
     # Grid places the surrogate peak (t_M=0) at t=0 with `post_merger`
     # seconds of buffer after it, so the ringdown is captured and the
     # Tukey roll-off never touches the merger.
@@ -215,17 +233,15 @@ def nrsur7dq4_nn_frequency_domain(
     t_M_eval = jnp.clip(t_M_jax, t_native_min, t_native_max)
 
     # Convert reference_frequency → t_ref in units of M by inverting the
-    # surrogate's omega(t).  This matches LAL/gwsurrogate's fM_ref → t_ref
-    # path so orbphase(t_ref) = 0 for the JAX evaluation too.
-    from jax_nrsur7dq4_nn.fref import _omega_to_tref
-
+    # surrogate's omega(t).  This makes orbphase(t_ref) = 0, matching
+    # LAL/gwsurrogate's fM_ref → t_ref convention.
     omega_ref = np.pi * f_ref * M_total_sec   # orbital freq in 1/M
     dyn = geometric_model.get_dynamics(sur_params)
     t_ref_M = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
 
     hp_dim, hc_dim = geometric_model(
         t_M_eval, sur_params, inclination=iota, phi_ref=phase,
-        t_ref=t_ref_M,
+        t_ref=t_ref_M, anchor_frame_at_tref=True,
     )
 
     # ── 3. Physical amplitude scaling + mask + window ────────────────────

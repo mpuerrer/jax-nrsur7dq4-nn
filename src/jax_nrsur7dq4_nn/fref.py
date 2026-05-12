@@ -201,16 +201,28 @@ def _solve_newton(
     max_iter: int,
     tol: float,
     verbose: bool,
+    *,
+    max_backtrack: int = 8,
+    spin_bound: float = 0.8,
 ) -> tuple[Array, dict]:
-    """Run Newton's method on a 6-d residual function.
+    """Run damped Newton's method on a 6-d residual function.
+
+    Uses a simple backtracking line search: if a full Newton step increases
+    ``||residual||`` or pushes any spin component outside ``[-spin_bound,
+    spin_bound]``, the step length is halved (up to ``max_backtrack`` times)
+    until progress is made.  This keeps the solver stable for strongly
+    precessing configurations where the naive Newton step overshoots the
+    valid spin region and the NN then produces garbage.
 
     Parameters
     ----------
-    residual_fn : callable (6,) -> (6,) — the residual to zero out.
-    chi_init    : (6,) initial guess.
-    max_iter    : maximum iterations.
-    tol         : convergence tolerance on ||residual||.
-    verbose     : print iteration info.
+    residual_fn    : callable (6,) -> (6,) — the residual to zero out.
+    chi_init       : (6,) initial guess.
+    max_iter       : maximum outer iterations.
+    tol            : convergence tolerance on ||residual||.
+    verbose        : print iteration info.
+    max_backtrack  : halving steps per iteration before giving up.
+    spin_bound     : reject steps that push |chi_i| above this value.
 
     Returns
     -------
@@ -220,13 +232,12 @@ def _solve_newton(
     jac_fn = jax.jacobian(residual_fn)
 
     chi = chi_init.astype(jnp.float64)
+    r = residual_fn(chi).astype(jnp.float64)
+    residual_norm = float(jnp.linalg.norm(r))
     converged = False
-    residual_norm = float("inf")
+    i = 0
 
     for i in range(max_iter):
-        r = residual_fn(chi).astype(jnp.float64)
-        residual_norm = float(jnp.linalg.norm(r))
-
         if verbose:
             print(f"  Newton iter {i}: ||residual|| = {residual_norm:.3e}")
 
@@ -245,7 +256,32 @@ def _solve_newton(
             )
             break
 
-        chi = chi - delta
+        # Backtracking: accept the first step that is in-bounds and that
+        # decreases the residual norm.
+        step = 1.0
+        accepted = False
+        for _k in range(max_backtrack + 1):
+            chi_trial = chi - step * delta
+            if float(jnp.max(jnp.abs(chi_trial))) > spin_bound:
+                step *= 0.5
+                continue
+            r_trial = residual_fn(chi_trial).astype(jnp.float64)
+            norm_trial = float(jnp.linalg.norm(r_trial))
+            if jnp.isfinite(norm_trial) and norm_trial < residual_norm:
+                chi = chi_trial
+                r = r_trial
+                residual_norm = norm_trial
+                accepted = True
+                break
+            step *= 0.5
+
+        if not accepted:
+            warnings.warn(
+                f"Newton line search stalled at iteration {i} "
+                f"(||residual|| = {residual_norm:.3e}). Returning current estimate.",
+                stacklevel=3,
+            )
+            break
 
     if not converged and residual_norm >= tol:
         warnings.warn(
