@@ -10,25 +10,37 @@ FFT'd, and returned as frequency-domain polarisations on bilby's
 so the two paths agree by construction.
 
 Spin-input convention: the ``a_1, tilt_1, ...`` bilby parameters give
-Cartesian spins ``(s1, s2)`` interpreted at ``reference_frequency`` — the
-standard LALSimulation / PE convention.  The JAX NN itself is trained with
-spins at the start of its native time grid (~-4300 M); these two references
-differ substantially for strongly-precessing systems because the spins
-precess over the inspiral.
+Cartesian spins ``(s1, s2)``.  The default (``spin_remap_backend="t0"``)
+interprets these directly as spins at the start of the NN's native time
+grid (``t[0] ≈ -4300 M``), which is the frame the NN was trained in.  No
+backward dynamics integration runs per likelihood call.  This is the
+``f_low=0`` / ``t_ref=t[0]`` convention: the reference time is fixed by
+the surrogate, not by the requested spin state, so it is identical for
+every parameter point.
 
-By default the spin remap uses gwsurrogate's ODE backward integration
-(``spin_remap_backend="gwsurrogate"``), which gives t0 spins numerically
-identical to those used internally by ``gwsurrogate.NRSur7dq4(f_ref=...)``.
-This avoids Newton convergence failures for strongly-precessing configurations
-and eliminates the ~0.7% mismatch that accumulated when using the JAX Newton
-solver for those cases.  The Newton solver is still available via
-``spin_remap_backend="newton"`` for use without a gwsurrogate installation.
+For self-consistent PE this is the cheapest, cleanest choice: spin
+magnitudes are conserved under precession (so |a_1|, |a_2| priors are
+preserved) and isotropic directional priors are approximately preserved
+(precession is roughly a rigid rotation).  Posterior samples are
+"spins-at-t[0]"; if you need to compare with results reported at
+``f_ref = 20 Hz``, forward-integrate the posterior samples after sampling.
 
-The remap also returns the reference time ``t_ref`` fixed by the requested
-spins-at-``reference_frequency`` state. The surrogate is evaluated with that
-``t_ref`` so that ``orbphase(t_ref) = 0`` and the frame is anchored there —
-matching the ``dynamics_sur(omega_ref=...)`` convention used by
-gwsurrogate/LAL.
+For users who need the standard LALSim convention (spins specified at
+``reference_frequency``), two opt-in remap backends are available:
+
+  * ``"gwsurrogate"`` — gwsurrogate's ODE backward integration.  Gives t0
+    spins numerically identical to ``gwsurrogate.NRSur7dq4(f_ref=...)``,
+    correct for strongly-precessing configurations.  Requires either
+    ``gwsurrogate_dyn_sur`` in waveform_arguments or a prior call to
+    :func:`set_process_dyn_sur`.
+  * ``"newton"`` — JAX Newton solver in :mod:`jax_nrsur7dq4_nn.fref`.
+    Does not require gwsurrogate at inference time, but can fail to
+    converge for strongly precessing systems.
+
+When a remap backend is selected the surrogate is evaluated with the
+``t_ref`` returned by the remap so that ``orbphase(t_ref) = 0`` and the
+frame is anchored there — matching the ``dynamics_sur(omega_ref=...)``
+convention used by gwsurrogate/LAL.
 """
 
 from __future__ import annotations
@@ -240,18 +252,27 @@ def nrsur7dq4_nn_frequency_domain(
         ``duration``, ``sampling_frequency``, ``tukey_alpha``,
         ``reference_frequency``, ``minimum_frequency``
 
-        ``spin_remap_backend`` : ``"gwsurrogate"`` (default) or ``"newton"``.
-            Selects how spins at ``reference_frequency`` are mapped to the NN
-            input spins at t[0].  The gwsurrogate backend uses ODE backward
-            integration and is more accurate for strongly-precessing systems;
-            it requires either ``gwsurrogate_dyn_sur`` below or a prior call
-            to :func:`set_process_dyn_sur`.  The Newton backend uses the
-            JAX-based solver in :mod:`jax_nrsur7dq4_nn.fref` and does not
-            require gwsurrogate at inference time.
+        ``spin_remap_backend`` : ``"t0"`` (default), ``"gwsurrogate"``, or
+            ``"newton"``.
+            ``"t0"`` skips the spin remap and feeds the bilby cartesian spins
+            directly to the NN as spins at ``t[0] ≈ -4300 M`` (the start of
+            the surrogate's native grid).  No gwsurrogate dependency at
+            evaluation time, no per-call ODE/Newton solve, fixed reference
+            time across the prior.  See module docstring for the prior
+            interpretation.
+            ``"gwsurrogate"`` and ``"newton"`` interpret the cartesian spins
+            at ``reference_frequency`` (standard LALSim convention) and
+            remap them to ``t[0]`` per-call.  ``"gwsurrogate"`` uses ODE
+            backward integration and requires either ``gwsurrogate_dyn_sur``
+            below or a prior call to :func:`set_process_dyn_sur`.
+            ``"newton"`` uses the JAX-based solver in
+            :mod:`jax_nrsur7dq4_nn.fref` and needs no gwsurrogate at
+            inference time but can fail for strongly precessing systems.
 
         ``gwsurrogate_dyn_sur`` : gwsurrogate dynamics surrogate object.
             Required when ``spin_remap_backend="gwsurrogate"`` unless
-            :func:`set_process_dyn_sur` was called beforehand.  Obtain via::
+            :func:`set_process_dyn_sur` was called beforehand; ignored by
+            the ``"t0"`` and ``"newton"`` backends.  Obtain via::
 
                 sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
                 dyn_sur = sur._sur_dimless.dynamics_sur
@@ -298,15 +319,22 @@ def nrsur7dq4_nn_frequency_domain(
     M_total = mass_1 + mass_2
     M_total_sec = M_total * _MTSUN_SI
 
-    # ── 2. Remap spins: (s1, s2)_at_fref → (s1, s2)_at_t[0] ──────────────
-    # bilby supplies spins at reference_frequency (the LALSim convention),
-    # but the NN is trained with spins at the start of its native time grid.
+    # ── 2. Spin convention: cartesian spins → NN input ───────────────────
+    # bilby_to_lalsimulation_spins returns cartesian (s1, s2) in the L-aligned
+    # frame.  The default ``t0`` backend interprets these directly as spins
+    # at the surrogate's t[0]; the ``gwsurrogate``/``newton`` backends treat
+    # them as spins at reference_frequency and remap to t[0] per-call.
     chiA_at_fref = np.array([s1x, s1y, s1z])
     chiB_at_fref = np.array([s2x, s2y, s2z])
 
-    spin_remap_backend = kwargs.get("spin_remap_backend", "gwsurrogate")
+    spin_remap_backend = kwargs.get("spin_remap_backend", "t0")
 
-    if spin_remap_backend == "gwsurrogate":
+    if spin_remap_backend == "t0":
+        sur_params_remap = np.concatenate(
+            [[q], chiA_at_fref, chiB_at_fref]
+        )
+        _remap_info = {"t_ref": None}
+    elif spin_remap_backend == "gwsurrogate":
         dyn_sur = kwargs.get("gwsurrogate_dyn_sur") or _process_dyn_sur
         if dyn_sur is None:
             raise RuntimeError(
@@ -329,7 +357,7 @@ def nrsur7dq4_nn_frequency_domain(
     else:
         raise ValueError(
             f"Unknown spin_remap_backend={spin_remap_backend!r}. "
-            "Choose 'gwsurrogate' or 'newton'."
+            "Choose 't0', 'gwsurrogate', or 'newton'."
         )
 
     sur_params = jnp.asarray(sur_params_remap, dtype=jnp.float64)
@@ -348,15 +376,17 @@ def nrsur7dq4_nn_frequency_domain(
     valid_mask = (t_M_jax >= t_native_min) & (t_M_jax <= t_native_max)
     t_M_eval = jnp.clip(t_M_jax, t_native_min, t_native_max)
 
-    # Reuse the reference time computed by the spin remap.  gwsurrogate fixes
-    # t_ref from the requested spins-at-f_ref state, then evolves from that
-    # epoch. Recomputing t_ref from the solved t[0] NN parameters shifts the
-    # phase by a small but coherent amount.
+    # For the remap backends, reuse the reference time computed by the remap.
+    # gwsurrogate fixes t_ref from the requested spins-at-f_ref state, then
+    # evolves from that epoch. For the ``t0`` backend, t_ref is None and the
+    # NN's natural t[0] frame is used (no orbphase shift, no quaternion
+    # rotation).
     t_ref_M = _remap_info["t_ref"]
+    anchor_frame = t_ref_M is not None
 
     hp_dim, hc_dim = geometric_model(
         t_M_eval, sur_params, inclination=iota, phi_ref=phase,
-        t_ref=t_ref_M, anchor_frame_at_tref=True,
+        t_ref=t_ref_M, anchor_frame_at_tref=anchor_frame,
     )
 
     # ── 3. Physical amplitude scaling + mask + window ────────────────────

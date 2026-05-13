@@ -127,12 +127,18 @@ def main():
 
     geo_model = NRSur7dq4NNModelGeometric()
 
+    # spin_remap_backend="t0": cartesian spins from bilby_to_lalsimulation_spins
+    # are interpreted directly as spins at the surrogate's t[0] (~-4300 M).
+    # No per-call ODE/Newton solve.  Switch to "gwsurrogate" to remap from
+    # spins-at-reference_frequency via gwsurrogate's ODE backward integration;
+    # LazyDynSur is only consumed in that case.
     waveform_arguments = dict(
         geometric_model=geo_model,
         gwsurrogate_dyn_sur=LazyDynSur(),
         duration=duration,
         sampling_frequency=sampling_frequency,
         reference_frequency=reference_frequency,
+        spin_remap_backend="t0",
     )
 
     waveform_generator = bilby.gw.WaveformGenerator(
