@@ -5,37 +5,42 @@ Companion to ``bilby_run_nrsur7dq4nn.py`` with ``spin_remap_backend="t0"``.
 Posteriors sampled in the t[0] convention have spin parameters defined at
 the surrogate's start (~-4300 M).  This script forward-integrates each
 sample's NN-predicted spin/quaternion trajectory to the requested f_ref
-(default 20 Hz) and writes a *sidecar* result file with the standard
-LALSim-convention quantities added.
+(default 20 Hz) and writes a *remapped* result file with the standard
+LALSim-convention quantities **overwriting** the original spin columns.
 
 Usage
 -----
     python remap_posterior_t0_to_fref.py RESULT.json
     python remap_posterior_t0_to_fref.py RESULT.json --f-ref-hz 20.0
 
-The sidecar is written next to the input as ``<stem>_at_fref.<ext>``.
+Default output path is ``<input_stem>_remapped_fref<N>Hz<ext>`` next to
+the input.  ``result.meta_data["spin_remap"]`` is stamped with the remap
+target frequency, the original convention, and the method, so downstream
+consumers can detect that a result has been remapped.
 
-Added columns (per row of ``result.posterior``)
------------------------------------------------
-  Cartesian (inertial-at-t_ref frame, gwsurrogate convention):
-    chiA_x_at_fref, chiA_y_at_fref, chiA_z_at_fref,
-    chiB_x_at_fref, chiB_y_at_fref, chiB_z_at_fref
-  Diagnostics:
-    t_ref_M_at_fref, omega_at_fref, in_range_at_fref
-  Derived spin summaries:
-    chi_eff_at_fref, chi_p_at_fref
-  Bilby angles at f_ref (inverse of bilby_to_lalsimulation_spins):
-    a_1_at_fref, a_2_at_fref, tilt_1_at_fref, tilt_2_at_fref,
-    phi_12_at_fref, phi_jl_at_fref, theta_jn_at_fref
+Posterior columns
+-----------------
+The standard bilby spin/orientation columns are **overwritten** with their
+values at f_ref:
+    a_1, a_2, tilt_1, tilt_2, phi_12, phi_jl, theta_jn,
+    spin_1x, spin_1y, spin_1z, spin_2x, spin_2y, spin_2z,
+    iota, cos_tilt_1, cos_tilt_2, chi_1_in_plane, chi_2_in_plane,
+    chi_eff, chi_p, phi_1, phi_2, reference_frequency
+(derived columns are regenerated via ``generate_all_bbh_parameters``).
 
-Out-of-range samples (those whose 20 Hz is past the safe inspiral region
-for their mass) are kept in the output but flagged via ``in_range_at_fref``;
-downstream analyses should filter on that column.
+Diagnostic columns are added with a ``_remap`` suffix:
+    t_ref_M_remap   — t_ref in units of M (gwsurrogate convention).
+    omega_ref_remap — π · f_ref · M_sec (orbital ω at t_ref, sanity).
+    in_range_remap  — bool; False if f_ref past safe inspiral region.
+
+Out-of-range samples are kept in the output but flagged via
+``in_range_remap``; downstream analyses should filter on that column.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import os
 import sys
 from pathlib import Path
@@ -60,27 +65,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--output", default=None,
-        help="Output path.  Default: <input_stem>_at_fref<ext> next to input.",
+        help="Output path.  Default: <input_stem>_remapped_fref<N>Hz<ext>.",
     )
     return p
-
-
-def _compute_chi_eff(q_mass_ratio, chiA_z, chiB_z):
-    """chi_eff = (m1*s1z + m2*s2z) / (m1 + m2) with q = m1/m2 >= 1."""
-    return (q_mass_ratio * chiA_z + chiB_z) / (1.0 + q_mass_ratio)
-
-
-def _compute_chi_p(q_mass_ratio, chiA_xy, chiB_xy):
-    """chi_p = max(s1_perp, q*(4q+3)/(4+3q) * s2_perp), q = m1/m2 >= 1.
-
-    Hannam et al. 2014 convention.  ``chi*_xy`` are 2-component perpendicular
-    spin vectors with magnitude ``s_perp = sqrt(sx^2 + sy^2)``.
-    """
-    import numpy as np
-    s1_perp = np.linalg.norm(chiA_xy, axis=-1)
-    s2_perp = np.linalg.norm(chiB_xy, axis=-1)
-    factor = q_mass_ratio * (4.0 * q_mass_ratio + 3.0) / (4.0 + 3.0 * q_mass_ratio)
-    return np.maximum(s1_perp, factor * s2_perp)
 
 
 def _cartesian_to_bilby_angles_row(
@@ -122,7 +109,10 @@ def main() -> int:
     import numpy as np
     import bilby
     from bilby.core.utils.constants import solar_mass as SOLAR_MASS_KG
-    from bilby.gw.conversion import bilby_to_lalsimulation_spins
+    from bilby.gw.conversion import (
+        bilby_to_lalsimulation_spins,
+        generate_spin_parameters,
+    )
 
     from jax_nrsur7dq4_nn import (
         NRSur7dq4NNModelGeometric,
@@ -178,10 +168,9 @@ def main() -> int:
     mass_1 = posterior["mass_1"].to_numpy()
     mass_2 = posterior["mass_2"].to_numpy()
     M_total = mass_1 + mass_2
-    q_mass_ratio = mass_1 / mass_2
 
     params = np.empty((n_samples, 7))
-    params[:, 0] = q_mass_ratio
+    params[:, 0] = mass_1 / mass_2
     params[:, 1:4] = s1_t0
     params[:, 4:7] = s2_t0
 
@@ -194,17 +183,14 @@ def main() -> int:
     )
     chiA = out["chiA_at_fref"]   # (N, 3) inertial-at-t_ref
     chiB = out["chiB_at_fref"]
-    n_oor = int(np.sum(~out["in_range"]))
+    in_range = np.asarray(out["in_range"]).astype(bool)
+    n_oor = int(np.sum(~in_range))
     if n_oor:
         print(f"  WARNING: {n_oor}/{n_samples} samples have f_ref past safe "
-              "inspiral range (flagged in_range_at_fref=False)",
+              "inspiral range (flagged in_range_remap=False)",
               file=sys.stderr)
 
-    # ── Step 3: derived quantities ─────────────────────────────────────
-    chi_eff = _compute_chi_eff(q_mass_ratio, chiA[:, 2], chiB[:, 2])
-    chi_p = _compute_chi_p(q_mass_ratio, chiA[:, :2], chiB[:, :2])
-
-    # ── Step 4: inverse to bilby angles at f_ref ───────────────────────
+    # ── Step 3: inverse to bilby angles at f_ref ───────────────────────
     print("Inverting to bilby angles at f_ref ...", file=sys.stderr)
     a_1_f = np.empty(n_samples)
     a_2_f = np.empty(n_samples)
@@ -224,50 +210,88 @@ def main() -> int:
                         args.f_ref_hz, phase_arr[i],
                     )
                 )
-        except Exception as e:
+        except Exception:
             # LAL can fail for pathological inputs (NaN spins, etc.).  Mark
             # this row out-of-range and fill with NaN.
             a_1_f[i] = a_2_f[i] = tilt_1_f[i] = tilt_2_f[i] = np.nan
             phi_12_f[i] = phi_jl_f[i] = theta_jn_f[i] = np.nan
-            out["in_range"][i] = False
+            in_range[i] = False
 
-    # ── Step 5: write sidecar ──────────────────────────────────────────
-    new_cols = {
-        "chiA_x_at_fref": chiA[:, 0],
-        "chiA_y_at_fref": chiA[:, 1],
-        "chiA_z_at_fref": chiA[:, 2],
-        "chiB_x_at_fref": chiB[:, 0],
-        "chiB_y_at_fref": chiB[:, 1],
-        "chiB_z_at_fref": chiB[:, 2],
-        "t_ref_M_at_fref": out["t_ref_M"],
-        "omega_at_fref": out["omega_at_fref"],
-        "in_range_at_fref": out["in_range"],
-        "chi_eff_at_fref": chi_eff,
-        "chi_p_at_fref": chi_p,
-        "a_1_at_fref": a_1_f,
-        "a_2_at_fref": a_2_f,
-        "tilt_1_at_fref": tilt_1_f,
-        "tilt_2_at_fref": tilt_2_f,
-        "phi_12_at_fref": phi_12_f,
-        "phi_jl_at_fref": phi_jl_f,
-        "theta_jn_at_fref": theta_jn_f,
-    }
-    for k, v in new_cols.items():
-        posterior[k] = v
+    # ── Step 4: overwrite standard bilby columns with remapped values ──
+    posterior["a_1"] = a_1_f
+    posterior["a_2"] = a_2_f
+    posterior["tilt_1"] = tilt_1_f
+    posterior["tilt_2"] = tilt_2_f
+    posterior["phi_12"] = phi_12_f
+    posterior["phi_jl"] = phi_jl_f
+    posterior["theta_jn"] = theta_jn_f
+    posterior["reference_frequency"] = float(args.f_ref_hz)
+
+    # Drop derived spin columns so generate_all_bbh_parameters re-derives
+    # them consistently from the new angles + f_ref.
+    derived_to_drop = [
+        "iota",
+        "spin_1x", "spin_1y", "spin_1z",
+        "spin_2x", "spin_2y", "spin_2z",
+        "cos_tilt_1", "cos_tilt_2",
+        "chi_1_in_plane", "chi_2_in_plane",
+        "chi_eff", "chi_p",
+        "phi_1", "phi_2",
+    ]
+    posterior = posterior.drop(
+        columns=[c for c in derived_to_drop if c in posterior.columns]
+    )
+
+    # Add diagnostics under _remap suffix (distinguishes from any future
+    # bilby column reusing these names).
+    posterior["t_ref_M_remap"] = np.asarray(out["t_ref_M"])
+    posterior["omega_ref_remap"] = np.asarray(out["omega_at_fref"])
+    posterior["in_range_remap"] = in_range
+
+    # ── Step 5: regenerate bilby-derived spin columns at f_ref ─────────
+    # NOTE: we use generate_spin_parameters rather than the more general
+    # generate_all_bbh_parameters because the latter (via
+    # _generate_all_cbc_parameters) unconditionally overrides
+    # ``reference_frequency`` with its hardcoded default of 50 Hz when no
+    # likelihood is passed, which would silently regenerate the cartesian
+    # spins at the wrong frame.  generate_spin_parameters honours the
+    # per-row reference_frequency column.
+    print("Regenerating derived spin columns ...", file=sys.stderr)
+    posterior = generate_spin_parameters(posterior)
     result.posterior = posterior
+
+    # ── Step 6: stamp meta_data and write ──────────────────────────────
+    if not isinstance(result.meta_data, dict):
+        result.meta_data = {}
+    result.meta_data["spin_remap"] = {
+        "remapped_to_fref_Hz": float(args.f_ref_hz),
+        "sampling_fref_Hz": float(args.sampling_fref_hz),
+        "original_convention": "spins-at-t[0] (NRSur7dq4 native t_native[0])",
+        "method": "NN forward integration of (chiA, chiB, quat) trajectories, "
+                  "frame-rotated by q(t_ref)^-1 into inertial-at-t_ref "
+                  "(gwsurrogate f_ref convention)",
+        "iota_approximation": "inclination at f_ref approximated by iota at "
+                              "sampling_fref_Hz when feeding the LAL inverse "
+                              "transform; theta_jn is exact, iota is "
+                              "approximate when sampling_fref != remap fref",
+        "n_out_of_range": int(n_oor),
+        "remapped_at_utc": datetime.datetime.now(datetime.timezone.utc)
+                                                  .isoformat(),
+    }
 
     # Determine output path & extension.
     in_ext = in_path.suffix.lstrip(".")  # "json", "hdf5", "pkl"
     if args.output:
         out_path = Path(args.output)
     else:
-        out_path = in_path.with_name(in_path.stem + "_at_fref" + in_path.suffix)
+        f_ref_tag = f"{int(round(args.f_ref_hz))}Hz" if float(args.f_ref_hz).is_integer() \
+            else f"{args.f_ref_hz:g}Hz".replace(".", "p")
+        out_path = in_path.with_name(
+            f"{in_path.stem}_remapped_fref{f_ref_tag}{in_path.suffix}"
+        )
 
-    # bilby's save_to_file uses outdir + label + extension; but the simplest
-    # path is to set outdir/label to match the chosen output path.
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_dir = str(out_path.parent)
-    out_label = out_path.stem
     print(f"Writing {out_path} ...", file=sys.stderr)
     result.save_to_file(
         outdir=out_dir,
@@ -275,7 +299,8 @@ def main() -> int:
         extension=in_ext,
     )
     print(f"  wrote {out_path}", file=sys.stderr)
-    print(f"  added {len(new_cols)} columns; {n_oor} samples flagged out-of-range",
+    print(f"  overwrote standard spin columns at f_ref={args.f_ref_hz} Hz; "
+          f"{n_oor} samples flagged out-of-range",
           file=sys.stderr)
     return 0
 
