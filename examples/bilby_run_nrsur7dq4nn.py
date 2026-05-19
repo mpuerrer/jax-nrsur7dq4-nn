@@ -18,7 +18,14 @@ Usage
     python bilby_run_nrsur7dq4nn.py --npool 60
     python bilby_run_nrsur7dq4nn.py --quick --npool 60
 
-The result is saved to ``outdir/nrsur7dq4nn_injection_result.json``.
+    # Sample with spins at t[0] (fast), then post-hoc remap to f_ref:
+    python bilby_run_nrsur7dq4nn.py --npool 60 --spin-convention t0 --post-remap
+
+    # Sample directly in the f_ref (LALSim) convention via gwsurrogate ODE:
+    python bilby_run_nrsur7dq4nn.py --npool 60 --spin-convention fref
+
+The result is saved to
+``outdir_nrsur7dq4nn/nrsur7dq4nn_injection_<convention>_result.json``.
 """
 
 from __future__ import annotations
@@ -26,6 +33,7 @@ from __future__ import annotations
 import argparse
 import multiprocessing
 import os
+import sys
 
 
 def main():
@@ -55,7 +63,41 @@ def main():
         "Also relaxes sampler convergence (dynesty: npoints=100, naccept=20, "
         "maxmcmc=1000, dlogz=1.0; bilby_mcmc: nsamples=300, ntemps=4).",
     )
+    # Spin convention: how cartesian spins from bilby_to_lalsimulation_spins
+    # are interpreted by the NN surrogate during likelihood evaluation.
+    parser.add_argument(
+        "--spin-convention", choices=["t0", "fref"], default="t0",
+        help="Spin convention used during sampling. "
+             "'t0' (default): cartesian spins from bilby are fed directly "
+             "to the NN as spins at the surrogate's t[0] (~-4300 M); no "
+             "per-call ODE solve, fast. The posterior is in the t[0] "
+             "convention; run with --post-remap (or call "
+             "remap_posterior_t0_to_fref.py afterwards) to convert to the "
+             "standard f_ref convention. "
+             "'fref': spins at reference_frequency (LALSim convention); "
+             "each likelihood call ODE-integrates back to t[0] via "
+             "gwsurrogate. Slower per likelihood, but the posterior is "
+             "already in the f_ref convention.",
+    )
+    parser.add_argument(
+        "--post-remap", action="store_true",
+        help="After sampling with --spin-convention t0, forward-remap the "
+             "posterior to the f_ref convention (calls "
+             "remap_posterior_t0_to_fref.py on the saved result). "
+             "Only valid with --spin-convention t0.",
+    )
+    parser.add_argument(
+        "--f-ref-remap-hz", type=float, default=None,
+        help="Target f_ref (Hz) for --post-remap. Defaults to the run's "
+             "reference_frequency.",
+    )
     args = parser.parse_args()
+
+    if args.post_remap and args.spin_convention != "t0":
+        parser.error(
+            "--post-remap is only meaningful with --spin-convention t0; "
+            "an fref-convention posterior is already in the target frame."
+        )
 
     if args.quick:
         args.npoints = 100
@@ -98,7 +140,7 @@ def main():
     # ── Configuration ─────────────────────────────────────────────────────
 
     outdir = "outdir_nrsur7dq4nn"
-    label = "nrsur7dq4nn_injection"
+    label = f"nrsur7dq4nn_injection_{args.spin_convention}"
 
     duration = 4.0
     sampling_frequency = 4096.0
@@ -127,19 +169,22 @@ def main():
 
     geo_model = NRSur7dq4NNModelGeometric()
 
-    # spin_remap_backend="t0": cartesian spins from bilby_to_lalsimulation_spins
-    # are interpreted directly as spins at the surrogate's t[0] (~-4300 M).
-    # No per-call ODE/Newton solve.  Switch to "gwsurrogate" to remap from
-    # spins-at-reference_frequency via gwsurrogate's ODE backward integration;
-    # LazyDynSur is only consumed in that case.
+    # CLI --spin-convention selects the bilby_source spin_remap_backend.
+    #   t0   -> "t0":          cartesian spins fed directly as spins at the
+    #                          surrogate's t[0] (~-4300 M); no ODE solve.
+    #   fref -> "gwsurrogate": cartesian spins interpreted at reference_
+    #                          frequency and ODE-remapped to t[0] each call.
+    # LazyDynSur is only needed for the gwsurrogate backend.
+    spin_remap_backend = "t0" if args.spin_convention == "t0" else "gwsurrogate"
     waveform_arguments = dict(
         geometric_model=geo_model,
-        gwsurrogate_dyn_sur=LazyDynSur(),
         duration=duration,
         sampling_frequency=sampling_frequency,
         reference_frequency=reference_frequency,
-        spin_remap_backend="t0",
+        spin_remap_backend=spin_remap_backend,
     )
+    if spin_remap_backend == "gwsurrogate":
+        waveform_arguments["gwsurrogate_dyn_sur"] = LazyDynSur()
 
     waveform_generator = bilby.gw.WaveformGenerator(
         duration=duration,
@@ -257,6 +302,41 @@ def main():
     ifos.to_pickle(outdir=outdir, label=label)
 
     result.plot_corner()
+
+    # ── Post-sampling: spin-convention follow-up ─────────────────────────
+    result_path = os.path.join(outdir, f"{label}_result.json")
+
+    if args.post_remap:
+        import subprocess
+        f_ref_remap = (
+            args.f_ref_remap_hz if args.f_ref_remap_hz is not None
+            else reference_frequency
+        )
+        remap_script = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "remap_posterior_t0_to_fref.py",
+        )
+        print(
+            f"\n[post-remap] forward-remapping posterior to f_ref="
+            f"{f_ref_remap} Hz via {remap_script}",
+            file=sys.stderr,
+        )
+        subprocess.run(
+            [
+                sys.executable, remap_script, result_path,
+                "--f-ref-hz", str(f_ref_remap),
+                "--sampling-fref-hz", str(reference_frequency),
+            ],
+            check=True,
+        )
+    elif args.spin_convention == "t0":
+        print(
+            "\n[NOTE] Posterior is in the t[0] spin convention. "
+            "To convert to the standard f_ref convention, run:\n"
+            f"    python {os.path.join(os.path.dirname(__file__) or '.', 'remap_posterior_t0_to_fref.py')} "
+            f"{result_path}",
+            file=sys.stderr,
+        )
 
 
 if __name__ == "__main__":
