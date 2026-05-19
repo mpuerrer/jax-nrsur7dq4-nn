@@ -118,8 +118,13 @@ def _plot_2d_scatter(plot_dir, q, chi_perp, dchi_max, valid):
 
 
 def _plot_blowup_traj(plot_dir, idx, q, chiA_t0, chiB_t0, M_total, f_ref,
-                     model, dyn_sur):
-    """Plot NN vs gwsur forward spin trajectories from the same s_t0."""
+                     model, dyn_sur, label="blowup", title_prefix=None):
+    """Plot NN vs gwsur forward spin trajectories from the same s_t0.
+
+    ``label`` is used in the output filename (``{label}_traj_i{idx}.png``).
+    ``title_prefix`` overrides the default suptitle prefix; defaults to
+    "Worst NN-blowup offender" for backward compatibility.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -194,8 +199,10 @@ def _plot_blowup_traj(plot_dir, idx, q, chiA_t0, chiB_t0, M_total, f_ref,
     a2 = float(np.linalg.norm(chiB_t0))
     extrap = "OUTSIDE native grid (extrapolating)" if not t_ref_inside \
         else "inside native grid"
+    prefix = title_prefix if title_prefix is not None \
+        else "Worst NN-blowup offender"
     fig.suptitle(
-        f"Worst NN-blowup offender (i={idx})  "
+        f"{prefix} (i={idx})  "
         f"q={q:.3f}  M={M_total:.1f}  f_ref={f_ref:.2f} Hz  "
         f"|chiA|={a1:.3f}  |chiB|={a2:.3f}\n"
         f"omega_ref = {omega_ref:.4f} rad/M, "
@@ -204,7 +211,7 @@ def _plot_blowup_traj(plot_dir, idx, q, chiA_t0, chiB_t0, M_total, f_ref,
         fontsize=10,
     )
     fig.tight_layout()
-    out = os.path.join(plot_dir, f"blowup_traj_i{idx}.png")
+    out = os.path.join(plot_dir, f"{label}_traj_i{idx}.png")
     fig.savefig(out, dpi=130)
     plt.close(fig)
 
@@ -234,7 +241,7 @@ def _plot_blowup_traj(plot_dir, idx, q, chiA_t0, chiB_t0, M_total, f_ref,
     ax.grid(alpha=0.3)
     ax.legend(loc="best", fontsize=9)
     fig.tight_layout()
-    out2 = os.path.join(plot_dir, f"blowup_norms_i{idx}.png")
+    out2 = os.path.join(plot_dir, f"{label}_norms_i{idx}.png")
     fig.savefig(out2, dpi=130)
     plt.close(fig)
 
@@ -415,11 +422,30 @@ def main() -> int:
                 float(q[iworst]), chiA_t0[iworst], chiB_t0[iworst],
                 float(M_total[iworst]), float(f_ref[iworst]),
                 model, dyn_sur,
+                label="blowup",
+                title_prefix="Worst NN-blowup offender",
             )
             print(f"Saved blowup trajectory plots → {p1}, {p2}",
                   file=sys.stderr)
         else:
-            print("(no blowup samples — skipping blowup trajectory plot)",
+            print("(no blowup samples)", file=sys.stderr)
+
+        # Also plot the worst valid offender (largest round-trip error
+        # among in-range, non-blowup, gwsur-OK samples).  After the
+        # forward-remap fix this is the dynamics-residual gap, not a
+        # blowup, so the NN and gwsur curves should track closely.
+        if n_valid > 0:
+            iworst_valid = int(np.argmax(np.where(valid, dchi_max, -np.inf)))
+            p1, p2 = _plot_blowup_traj(
+                args.plot_dir, iworst_valid,
+                float(q[iworst_valid]),
+                chiA_t0[iworst_valid], chiB_t0[iworst_valid],
+                float(M_total[iworst_valid]), float(f_ref[iworst_valid]),
+                model, dyn_sur,
+                label="worst_valid",
+                title_prefix="Worst valid offender (largest |Δχ| round-trip error)",
+            )
+            print(f"Saved worst-valid trajectory plots → {p1}, {p2}",
                   file=sys.stderr)
 
     if args.save:
