@@ -30,7 +30,6 @@ from jaxtyping import Array
 from jax_nrsur7dq4_nn.fref import _safe_inspiral_range
 from jax_nrsur7dq4_nn.model import NRSur7dq4NNModelGeometric
 from jax_nrsur7dq4_nn.nn_forward import piece_mlp_forward
-from jax_nrsur7dq4_nn.spline import _build_spline_coeffs, _eval_spline
 
 
 _MTSUN_SI: float = 4.925491025543576e-06
@@ -72,19 +71,25 @@ def _quat_at(
     t_native: Array,
     t_ref: Array,
 ) -> Array:
-    """Spline-interpolate a (4, T) quaternion trajectory at scalar t_ref.
+    """Linearly interpolate a (4, T) quaternion trajectory at scalar t_ref.
 
     Returns a unit-normalised (4,) float64 quaternion.
+
+    Linear (rather than cubic-spline) interpolation is deliberate: when
+    t_ref falls outside ``t_native`` (e.g. f_ref below the surrogate's
+    starting omega), ``jnp.interp`` clamps to the boundary value rather
+    than extrapolating via the spline's leading/trailing polynomial,
+    which can blow up arbitrarily.  The native grid (~230 nodes spanning
+    -4300 to 100 M) is fine enough that linear interpolation error is
+    well below the NN dynamics training residual.  Out-of-range cases
+    are flagged separately via ``in_range`` in the batch wrapper.
     """
     quat64 = quat_traj.astype(jnp.float64)
+    t64 = t_native.astype(jnp.float64)
+    t_ref64 = t_ref.astype(jnp.float64)
     norm = jnp.sqrt(jnp.sum(quat64 * quat64, axis=0, keepdims=True))
     quat_n = quat64 / jnp.maximum(norm, 1e-12)
-    t_ref_arr = jnp.atleast_1d(t_ref.astype(jnp.float64))
-    parts = []
-    for i in range(4):
-        yi = quat_n[i]
-        c = _build_spline_coeffs(t_native, yi)
-        parts.append(_eval_spline(t_ref_arr, t_native, yi, c)[0])
+    parts = [jnp.interp(t_ref64, t64, quat_n[i]) for i in range(4)]
     q = jnp.stack(parts)
     return q / jnp.maximum(jnp.linalg.norm(q), 1e-12)
 
@@ -94,17 +99,15 @@ def _vec_at(
     t_native: Array,
     t_ref: Array,
 ) -> Array:
-    """Spline-interpolate a (3, T) vector trajectory at scalar t_ref.
+    """Linearly interpolate a (3, T) vector trajectory at scalar t_ref.
 
-    Returns (3,) float64.
+    Returns (3,) float64.  See :func:`_quat_at` for why this is linear
+    rather than cubic-spline interpolation.
     """
     v64 = vec_traj.astype(jnp.float64)
-    t_ref_arr = jnp.atleast_1d(t_ref.astype(jnp.float64))
-    parts = []
-    for i in range(3):
-        yi = v64[i]
-        c = _build_spline_coeffs(t_native, yi)
-        parts.append(_eval_spline(t_ref_arr, t_native, yi, c)[0])
+    t64 = t_native.astype(jnp.float64)
+    t_ref64 = t_ref.astype(jnp.float64)
+    parts = [jnp.interp(t_ref64, t64, v64[i]) for i in range(3)]
     return jnp.stack(parts)
 
 
@@ -184,6 +187,7 @@ def _forward_remap_one(
         "chiB_at_fref": chiB_at_ref,
         "t_ref_M": t_ref,
         "omega_at_fref": omega_ref,
+        "omega_min": omega[0].astype(jnp.float64),
         "q_ref": q_ref,
     }
 
@@ -220,13 +224,19 @@ def forward_remap_t0_to_fref_batch(
       ``chiB_at_fref``    (N, 3) — body-B spin in inertial-at-t_ref frame.
       ``t_ref_M``         (N,)   — reference time in units of M.
       ``omega_at_fref``   (N,)   — π · f_ref_Hz · M_sec (sanity).
-      ``in_range``        (N,)   bool — False if omega_ref exceeded the safe
-                                  inspiral range and the result is unreliable.
+      ``in_range``        (N,)   bool — False if omega_ref fell outside
+                                  ``[omega(t_native[0]), omega_max_safe]``;
+                                  the result is then a clamped boundary
+                                  value, not an interpolation.
 
     Notes
     -----
-    Out-of-range samples are returned with their (extrapolated) values.
+    Out-of-range samples are returned with their (clamped) values.
     Callers should filter on ``in_range`` before using the spins.
+
+    The lower bound is checked per-sample (``omega_min`` depends on
+    parameters), the upper bound is computed once from the first sample
+    as a cheap proxy for the NN's late-inspiral safety cap.
 
     Vectorisation: the per-sample core is wrapped in ``jax.vmap``.  Throughput
     on a single CPU is typically a few thousand samples/s; for a 10⁴-sample
@@ -251,7 +261,7 @@ def forward_remap_t0_to_fref_batch(
 
     M_sec = M_total_Msun * _MTSUN_SI
     omega_ref_per_sample = float(np.pi) * float(f_ref_Hz) * M_sec  # (N,)
-    in_range_first_pass = omega_ref_per_sample <= omega_max_safe
+    in_range_upper = omega_ref_per_sample <= omega_max_safe
 
     # vmap the per-sample core over the N axis.
     params_jax = jnp.asarray(params)
@@ -266,13 +276,21 @@ def forward_remap_t0_to_fref_batch(
     chiB_np = np.asarray(out["chiB_at_fref"])
     t_ref_np = np.asarray(out["t_ref_M"])
     omega_np = np.asarray(out["omega_at_fref"])
+    omega_min_np = np.asarray(out["omega_min"])
+
+    # Per-sample lower bound: the NN's omega(t) starts at omega_min, so
+    # f_ref values below this correspond to times before t_native[0].
+    # Linear interpolation clamps to the boundary in that case, which is
+    # not a valid spin remap — flag and let the caller decide.
+    in_range_lower = omega_ref_per_sample >= omega_min_np
+    in_range = in_range_lower & in_range_upper
 
     return {
         "chiA_at_fref": chiA_np,
         "chiB_at_fref": chiB_np,
         "t_ref_M": t_ref_np,
         "omega_at_fref": omega_np,
-        "in_range": in_range_first_pass,
+        "in_range": in_range,
     }
 
 
