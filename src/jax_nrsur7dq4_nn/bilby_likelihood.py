@@ -83,13 +83,21 @@ class JAXGravitationalWaveTransient:
         tukey_alpha: float = 0.1,
         post_merger: float = 2.0,
         reference_frequency: float = 20.0,
+        spin_remap_backend: str = "gwsurrogate",
     ):
+        if spin_remap_backend not in ("gwsurrogate", "newton", "t0"):
+            raise ValueError(
+                f"Unknown spin_remap_backend={spin_remap_backend!r}. "
+                "Choose 'gwsurrogate', 'newton', or 't0'."
+            )
         self.geometric_model = geometric_model
         self.duration = float(duration)
         self.sampling_frequency = float(sampling_frequency)
         self.tukey_alpha = float(tukey_alpha)
         self.post_merger = float(post_merger)
         self.reference_frequency = float(reference_frequency)
+        self.spin_remap_backend = spin_remap_backend
+        self._anchor_frame_at_tref = spin_remap_backend != "t0"
 
         # Shared grid: surrogate peak (t_M=0) lands at t=0 with `post_merger`
         # seconds of room after it, matching bilby_source.py.
@@ -156,6 +164,7 @@ class JAXGravitationalWaveTransient:
         tukey_alpha: float = 0.1,
         post_merger: float = 2.0,
         reference_frequency: float = 20.0,
+        spin_remap_backend: str = "gwsurrogate",
     ):
         """Construct from a bilby ``InterferometerList``.
 
@@ -195,6 +204,7 @@ class JAXGravitationalWaveTransient:
             tukey_alpha=tukey_alpha,
             post_merger=post_merger,
             reference_frequency=reference_frequency,
+            spin_remap_backend=spin_remap_backend,
         )
 
     def _generate_fd_waveform(
@@ -220,19 +230,30 @@ class JAXGravitationalWaveTransient:
         valid_mask = (t_M >= self._t_native_min) & (t_M <= self._t_native_max)
         t_M_eval = jnp.clip(t_M, self._t_native_min, self._t_native_max)
 
-        if t_ref_M is None:
-            from jax_nrsur7dq4_nn.fref import _omega_to_tref
+        if self._anchor_frame_at_tref:
+            if t_ref_M is None:
+                from jax_nrsur7dq4_nn.fref import _omega_to_tref
 
-            # Backward-compatible fallback for older 16-column parameter
-            # arrays. New converted arrays carry the gwsurrogate-compatible
-            # t_ref computed during the spin remap.
-            omega_ref = jnp.pi * self.reference_frequency * M_total_sec
-            dyn = self.geometric_model.get_dynamics(sur_params)
-            t_ref_M = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
+                # Backward-compatible fallback for older 16-column parameter
+                # arrays. New converted arrays carry the gwsurrogate-compatible
+                # t_ref computed during the spin remap.
+                omega_ref = jnp.pi * self.reference_frequency * M_total_sec
+                dyn = self.geometric_model.get_dynamics(sur_params)
+                t_ref_M = _omega_to_tref(
+                    dyn["t_native"], dyn["omega"], omega_ref,
+                )
+            anchor = True
+        else:
+            # ``t0`` backend: spins are interpreted as already at t[0] of the
+            # NN's native grid; the NN's natural t[0] frame is used (no
+            # orbphase shift, no quaternion rotation). Matches
+            # ``bilby_source.spin_remap_backend='t0'``.
+            t_ref_M = None
+            anchor = False
 
         hp_dim, hc_dim = self.geometric_model(
             t_M_eval, sur_params, inclination=iota, phi_ref=phi_ref,
-            t_ref=t_ref_M, anchor_frame_at_tref=True,
+            t_ref=t_ref_M, anchor_frame_at_tref=anchor,
         )
 
         amp = M_total_sec * _C_SI / (d_L * _MPC_SI)
@@ -494,7 +515,8 @@ class JAXGravitationalWaveTransient:
         ifo_start_time: float,
         reference_frequency: float = 20.0,
         geometric_model: NRSur7dq4NNModelGeometric | None = None,
-        remap_spins_to_t0: bool = True,
+        spin_remap_backend: str = "gwsurrogate",
+        remap_spins_to_t0: bool | None = None,
     ) -> np.ndarray:
         """Convert a bilby posterior DataFrame to the parameter array expected
         by :meth:`single_log_likelihood` / :meth:`build_batched_log_likelihood`.
@@ -511,30 +533,51 @@ class JAXGravitationalWaveTransient:
         reference_frequency : float
             Reference frequency for spin conversion [Hz].
         geometric_model : NRSur7dq4NNModelGeometric, optional
-            Required when ``remap_spins_to_t0 is True`` (default). Used to
-            run the Newton spin-remap from spins-at-``reference_frequency``
-            to spins-at-t[0] (the NN's training convention).
-        remap_spins_to_t0 : bool
-            If True (default), remap the Cartesian spins produced by
-            ``bilby_to_lalsimulation_spins`` from ``reference_frequency`` to
-            the start of the surrogate's native time grid. This matches the
-            interpretation used by ``gwsurrogate(f_ref=...)`` and LAL's
-            NRSur7dq4 generator, and is required for cross-pipeline agreement
-            on precessing systems.
+            Required for the ``"newton"`` backend; auto-instantiated if None.
+        spin_remap_backend : {"gwsurrogate", "newton", "t0"}
+            How to interpret the cartesian spins returned by
+            ``bilby_to_lalsimulation_spins``.
+
+            - ``"gwsurrogate"`` (default): treat them as spins at
+              ``reference_frequency`` and ODE-integrate backward to t[0]
+              using gwsurrogate's internal dynamics surrogate. Matches a
+              run made with ``--spin-convention fref`` in
+              ``bilby_run_nrsur7dq4nn.py``.
+            - ``"newton"``: same target as gwsurrogate but using the JAX
+              Newton solver (``find_input_spins_at_fref_Hz``). Older
+              behaviour; slightly less accurate on strongly-precessing
+              configurations.
+            - ``"t0"``: treat them as spins already at t[0] (no remap, no
+              ODE solve). Matches a run made with ``--spin-convention t0``.
+
+        remap_spins_to_t0 : bool, deprecated
+            Legacy boolean flag. ``True`` ↦ ``"newton"``, ``False`` ↦
+            ``"t0"``. If supplied, overrides ``spin_remap_backend``.
 
         Returns
         -------
         params : (n_samples, 16 or 17) float64 ndarray
             Columns: [q, s1x, s1y, s1z, s2x, s2y, s2z, M_total, d_L, iota,
             phi_ref, ra, dec, psi, t_geo, gmst, (t_ref_M)]. The spin
-            components are values at t[0] when ``remap_spins_to_t0`` is True.
-            In that case ``t_ref_M`` is appended so the likelihood uses the
-            same gwsurrogate-compatible reference time as the spin remap.
+            components are values at t[0] for the ``"gwsurrogate"`` and
+            ``"newton"`` backends; ``t_ref_M`` is appended so the likelihood
+            uses the same gwsurrogate-compatible reference time as the
+            spin remap.  For ``"t0"`` no remap is done and the array is
+            16 columns wide.
         """
         from bilby.gw.conversion import bilby_to_lalsimulation_spins
         from bilby_cython.time import greenwich_mean_sidereal_time
 
-        if remap_spins_to_t0 and geometric_model is None:
+        if remap_spins_to_t0 is not None:
+            spin_remap_backend = "newton" if remap_spins_to_t0 else "t0"
+
+        if spin_remap_backend not in ("gwsurrogate", "newton", "t0"):
+            raise ValueError(
+                f"Unknown spin_remap_backend={spin_remap_backend!r}. "
+                "Choose 'gwsurrogate', 'newton', or 't0'."
+            )
+
+        if spin_remap_backend == "newton" and geometric_model is None:
             geometric_model = NRSur7dq4NNModelGeometric()
 
         solar_mass_kg = 1.988409870698050731911960804878414216e30
@@ -576,8 +619,8 @@ class JAXGravitationalWaveTransient:
 
         # Spins from bilby_to_lalsimulation_spins are defined at
         # ``reference_frequency``. The NN consumes spins at t[0] of its
-        # native grid, so remap each sample through the Newton solver.
-        if remap_spins_to_t0:
+        # native grid, so remap each sample using the requested backend.
+        if spin_remap_backend == "newton":
             from jax_nrsur7dq4_nn.fref import find_input_spins_at_fref_Hz
 
             for i in range(n):
@@ -595,6 +638,29 @@ class JAXGravitationalWaveTransient:
                 s2y_arr[i] = float(params_remap[5])
                 s2z_arr[i] = float(params_remap[6])
                 t_ref_arr[i] = float(remap_info["t_ref"])
+        elif spin_remap_backend == "gwsurrogate":
+            import gwsurrogate
+            from jax_nrsur7dq4_nn.fref import find_input_spins_gwsur
+
+            sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
+            dyn_sur = sur._sur_dimless.dynamics_sur
+
+            for i in range(n):
+                chiA = np.array([s1x_arr[i], s1y_arr[i], s1z_arr[i]])
+                chiB = np.array([s2x_arr[i], s2y_arr[i], s2z_arr[i]])
+                params_remap, remap_info = find_input_spins_gwsur(
+                    dyn_sur, float(q[i]), chiA, chiB,
+                    f_ref_Hz=reference_frequency,
+                    M_total_Msun=float(M_total[i]),
+                )
+                s1x_arr[i] = float(params_remap[1])
+                s1y_arr[i] = float(params_remap[2])
+                s1z_arr[i] = float(params_remap[3])
+                s2x_arr[i] = float(params_remap[4])
+                s2y_arr[i] = float(params_remap[5])
+                s2z_arr[i] = float(params_remap[6])
+                t_ref_arr[i] = float(remap_info["t_ref"])
+        # else: spin_remap_backend == "t0" — leave spins as-is, omit t_ref.
 
         geocent_time = df["geocent_time"].values
         t_geo = geocent_time - ifo_start_time
@@ -617,7 +683,7 @@ class JAXGravitationalWaveTransient:
             t_geo,
             gmst,
         ]
-        if remap_spins_to_t0:
+        if spin_remap_backend in ("gwsurrogate", "newton"):
             columns.append(t_ref_arr)
 
         params = np.column_stack(columns)
