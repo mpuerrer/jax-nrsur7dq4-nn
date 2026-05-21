@@ -412,18 +412,23 @@ def main():
         if inj_params is not None else {}
     )
 
+    # bilby.plot_corner with `parameters={}` produces an empty labels list
+    # and crashes on ax.set_xlabel(labels[0]).  Pass None for real-event
+    # runs (no injection_parameters), the truth dict otherwise.
+    truths_kwarg = truth_dict if truth_dict else None
+
     # Original posterior
     result.outdir = args.outdir
     result.label = f"{args.label}_original"
     result.plot_corner(
-        parameters=truth_dict,
+        parameters=truths_kwarg,
         filename=os.path.join(args.outdir, f"{args.label}_corner_original.png"),
     )
     print(f"  Saved original corner plot")
 
     # Resampled posterior
     resampled_result.plot_corner(
-        parameters=truth_dict,
+        parameters=truths_kwarg,
         filename=os.path.join(args.outdir, f"{args.label}_corner_resampled.png"),
     )
     print(f"  Saved resampled corner plot")

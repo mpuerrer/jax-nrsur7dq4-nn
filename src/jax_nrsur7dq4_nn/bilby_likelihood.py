@@ -389,6 +389,7 @@ class JAXGravitationalWaveTransient:
         t_native_min = self._t_native_min
         t_native_max = self._t_native_max
         reference_frequency = self.reference_frequency
+        anchor_frame_at_tref = self._anchor_frame_at_tref
         # Fixed, conservative inspiral cutoff for JIT-compatible omega→t_ref
         # inversion. Min observed n_safe across random draws was 185; 180
         # leaves headroom and avoids the numpy path in _safe_inspiral_range.
@@ -417,19 +418,27 @@ class JAXGravitationalWaveTransient:
             valid_mask = (t_M >= t_native_min) & (t_M <= t_native_max)
             t_M_eval = jnp.clip(t_M, t_native_min, t_native_max)
 
-            if t_ref_from_params is None:
-                # Backward-compatible fallback for older 16-column arrays.
-                omega_ref = jnp.pi * reference_frequency * M_total_sec
-                dyn = model.get_dynamics(sur_params)
-                t_ref_M = _omega_to_tref(
-                    dyn["t_native"], dyn["omega"], omega_ref, n_safe=n_safe,
-                )
+            if anchor_frame_at_tref:
+                if t_ref_from_params is None:
+                    # Backward-compatible fallback for older 16-column arrays.
+                    omega_ref = jnp.pi * reference_frequency * M_total_sec
+                    dyn = model.get_dynamics(sur_params)
+                    t_ref_M = _omega_to_tref(
+                        dyn["t_native"], dyn["omega"], omega_ref,
+                        n_safe=n_safe,
+                    )
+                else:
+                    t_ref_M = t_ref_from_params
             else:
-                t_ref_M = t_ref_from_params
+                # ``t0`` backend: no frame anchor, no omega→t_ref solve.
+                # Sidesteps the lineax solve in _omega_to_tref entirely,
+                # which is the right thing both for correctness and for
+                # avoiding GPU/float32 NaN failures in the spline solver.
+                t_ref_M = None
 
             hp_dim, hc_dim = model(
                 t_M_eval, sur_params, inclination=iota, phi_ref=phi_ref,
-                t_ref=t_ref_M, anchor_frame_at_tref=True,
+                t_ref=t_ref_M, anchor_frame_at_tref=anchor_frame_at_tref,
             )
 
             amp = M_total_sec * _C_SI / (d_L * _MPC_SI)
