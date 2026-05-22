@@ -67,6 +67,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--output", default=None,
         help="Output path.  Default: <input_stem>_remapped_fref<N>Hz<ext>.",
     )
+    p.add_argument(
+        "--remap-backend", choices=["nn", "gwsurrogate"], default="nn",
+        help="Forward-remap backend.  ``nn`` (default) uses the JAX NN's "
+             "predicted spin/quaternion trajectory and is fast (vmap'd, "
+             "seconds for a 10^4-sample posterior).  ``gwsurrogate`` integrates "
+             "the actual NRSur7dq4 spin ODE on CPU per sample (minutes for "
+             "10^4 samples) — slower but exact w.r.t. the surrogate's "
+             "dynamics, so prefer it when the NN's spin model is the "
+             "suspected dominant error source (strongly precessing systems).",
+    )
     return p
 
 
@@ -117,6 +127,7 @@ def main() -> int:
     from jax_nrsur7dq4_nn import (
         NRSur7dq4NNModelGeometric,
         forward_remap_t0_to_fref_batch,
+        forward_remap_t0_to_fref_gwsur_batch,
     )
 
     # ── Load the bilby result file ─────────────────────────────────────
@@ -175,12 +186,26 @@ def main() -> int:
     params[:, 4:7] = s2_t0
 
     # ── Step 2: forward-remap to f_ref ─────────────────────────────────
-    print(f"Loading NN surrogate ...", file=sys.stderr)
-    model = NRSur7dq4NNModelGeometric()
-    print(f"Forward-remapping to f_ref = {args.f_ref_hz} Hz ...", file=sys.stderr)
-    out = forward_remap_t0_to_fref_batch(
-        model, params, M_total, f_ref_Hz=args.f_ref_hz,
-    )
+    if args.remap_backend == "nn":
+        print(f"Loading NN surrogate ...", file=sys.stderr)
+        model = NRSur7dq4NNModelGeometric()
+        print(f"Forward-remapping (NN) to f_ref = {args.f_ref_hz} Hz ...",
+              file=sys.stderr)
+        out = forward_remap_t0_to_fref_batch(
+            model, params, M_total, f_ref_Hz=args.f_ref_hz,
+        )
+    else:
+        print(f"Loading gwsurrogate ...", file=sys.stderr)
+        import gwsurrogate
+        sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
+        dyn_sur = sur._sur_dimless.dynamics_sur
+        print(f"Forward-remapping (gwsurrogate ODE) to f_ref = {args.f_ref_hz} Hz ...",
+              file=sys.stderr)
+        print(f"  ({n_samples} samples, ~30-100 ms each on CPU; please wait) ...",
+              file=sys.stderr)
+        out = forward_remap_t0_to_fref_gwsur_batch(
+            dyn_sur, params, M_total, f_ref_Hz=args.f_ref_hz, progress=True,
+        )
     chiA = out["chiA_at_fref"]   # (N, 3) inertial-at-t_ref
     chiB = out["chiB_at_fref"]
     in_range = np.asarray(out["in_range"]).astype(bool)
@@ -263,13 +288,26 @@ def main() -> int:
     # ── Step 6: stamp meta_data and write ──────────────────────────────
     if not isinstance(result.meta_data, dict):
         result.meta_data = {}
+    if args.remap_backend == "nn":
+        method_str = (
+            "NN forward integration of (chiA, chiB, quat) trajectories, "
+            "frame-rotated by q(t_ref)^-1 into inertial-at-t_ref "
+            "(gwsurrogate f_ref convention)"
+        )
+    else:
+        method_str = (
+            "gwsurrogate dynamics-surrogate ODE (CPU per sample): forward-"
+            "integrate from t_native[0] with init_orbphase=0, init_quat=I; "
+            "find t_ref by inverting d(orbphase)/dt = pi*f_ref*M_sec; report "
+            "chiA(t_ref), chiB(t_ref) in the LAL-source-at-t_ref frame "
+            "(gwsurrogate f_ref convention)"
+        )
     result.meta_data["spin_remap"] = {
         "remapped_to_fref_Hz": float(args.f_ref_hz),
         "sampling_fref_Hz": float(args.sampling_fref_hz),
         "original_convention": "spins-at-t[0] (NRSur7dq4 native t_native[0])",
-        "method": "NN forward integration of (chiA, chiB, quat) trajectories, "
-                  "frame-rotated by q(t_ref)^-1 into inertial-at-t_ref "
-                  "(gwsurrogate f_ref convention)",
+        "remap_backend": args.remap_backend,
+        "method": method_str,
         "iota_approximation": "inclination at f_ref approximated by iota at "
                               "sampling_fref_Hz when feeding the LAL inverse "
                               "transform; theta_jn is exact, iota is "

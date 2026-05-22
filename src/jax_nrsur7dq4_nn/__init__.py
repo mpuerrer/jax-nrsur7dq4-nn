@@ -30,7 +30,10 @@ from jax_nrsur7dq4_nn.bilby_source import (
     nrsur7dq4_nn_frequency_domain,
     set_process_dyn_sur,
 )
-from jax_nrsur7dq4_nn.forward_remap import forward_remap_t0_to_fref_batch
+from jax_nrsur7dq4_nn.forward_remap import (
+    forward_remap_t0_to_fref_batch,
+    forward_remap_t0_to_fref_gwsur_batch,
+)
 from jax_nrsur7dq4_nn.fref import (
     find_input_spins_at_fref,
     find_input_spins_at_fref_Hz,
@@ -52,6 +55,7 @@ __all__ = [
     "find_input_spins_at_tref",
     "find_input_spins_gwsur",
     "forward_remap_t0_to_fref_batch",
+    "forward_remap_t0_to_fref_gwsur_batch",
     "JAXGravitationalWaveTransient",
     "nrsur7dq4_nn_frequency_domain",
     "build_td_grid",
