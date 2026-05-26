@@ -2,10 +2,23 @@
 """Bilby + dynesty injection-recovery run using the JAX NRSur7dq4 NN surrogate.
 
 This script:
-  1. Sets up the JAX NN surrogate as a bilby frequency-domain source model.
+  1. Sets up the JAX NN surrogate (or LAL-NRSur7dq4 with matching conditioning)
+     as a bilby frequency-domain source model.
   2. Injects a signal into simulated H1+L1 noise.
   3. Runs dynesty nested sampling via bilby.
   4. Saves the result for later importance sampling.
+
+The ``--waveform`` flag selects the recovery template:
+
+  * ``nn`` (default): JAX neural-network surrogate via
+    ``nrsur7dq4_nn_frequency_domain``.
+  * ``lal-td``: LAL ``NRSur7dq4`` via ``SimInspiralChooseTDWaveform`` followed
+    by the *same* Tukey + FFT + epoch-correction conditioning as the NN path
+    (``lal_nrsur7dq4_td_frequency_domain``). Use this to compare NN vs NRSur
+    posteriors with conditioning held fixed — bilby's native
+    ``lal_binary_black_hole`` instead routes through ``SimInspiralFD``
+    (Planck taper + high-pass) and conflates conditioning with waveform
+    content.
 
 Parallelisation uses bilby's built-in multiprocessing pool with the
 ``forkserver`` start method.  The forkserver is started before JAX is
@@ -41,6 +54,13 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--waveform", choices=["nn", "lal-td"], default="nn",
+        help="Recovery template: 'nn' (default) is the JAX NN surrogate; "
+             "'lal-td' is LAL NRSur7dq4 routed through SimInspiralChooseTDWaveform "
+             "and the same Tukey+FFT+epoch conditioning as the NN path. Use "
+             "'lal-td' for an apples-to-apples NN-vs-NRSur posterior comparison.",
     )
     parser.add_argument("--npool", type=int, default=1, help="Number of workers (1 = serial)")
     parser.add_argument(
@@ -99,6 +119,14 @@ def main():
             "an fref-convention posterior is already in the target frame."
         )
 
+    if args.waveform == "lal-td":
+        if args.post_remap:
+            parser.error(
+                "--post-remap does not apply to --waveform lal-td: LAL is "
+                "intrinsically in the f_ref spin convention."
+            )
+        # --spin-convention is silently ignored for the LAL TD path.
+
     if args.quick:
         args.npoints = 100
         args.naccept = 20
@@ -115,7 +143,12 @@ def main():
 
     import bilby
 
-    from jax_nrsur7dq4_nn import LazyDynSur, NRSur7dq4NNModelGeometric, nrsur7dq4_nn_frequency_domain
+    from jax_nrsur7dq4_nn import (
+        LazyDynSur,
+        NRSur7dq4NNModelGeometric,
+        lal_nrsur7dq4_td_frequency_domain,
+        nrsur7dq4_nn_frequency_domain,
+    )
 
     # Guard bilby_mcmc's Chain.plot against zero-range parameter chains.
     # np.histogram raises "Too many bins for data range" if a chain has not
@@ -140,7 +173,10 @@ def main():
     # ── Configuration ─────────────────────────────────────────────────────
 
     outdir = "outdir_nrsur7dq4nn"
-    label = f"nrsur7dq4nn_injection_{args.spin_convention}"
+    if args.waveform == "lal-td":
+        label = "nrsur7dq4_lal_td_injection"
+    else:
+        label = f"nrsur7dq4nn_injection_{args.spin_convention}"
 
     duration = 4.0
     sampling_frequency = 4096.0
@@ -167,29 +203,41 @@ def main():
 
     # ── Model setup ───────────────────────────────────────────────────────
 
-    geo_model = NRSur7dq4NNModelGeometric()
-
-    # CLI --spin-convention selects the bilby_source spin_remap_backend.
-    #   t0   -> "t0":          cartesian spins fed directly as spins at the
-    #                          surrogate's t[0] (~-4300 M); no ODE solve.
-    #   fref -> "gwsurrogate": cartesian spins interpreted at reference_
-    #                          frequency and ODE-remapped to t[0] each call.
-    # LazyDynSur is only needed for the gwsurrogate backend.
-    spin_remap_backend = "t0" if args.spin_convention == "t0" else "gwsurrogate"
-    waveform_arguments = dict(
-        geometric_model=geo_model,
-        duration=duration,
-        sampling_frequency=sampling_frequency,
-        reference_frequency=reference_frequency,
-        spin_remap_backend=spin_remap_backend,
-    )
-    if spin_remap_backend == "gwsurrogate":
-        waveform_arguments["gwsurrogate_dyn_sur"] = LazyDynSur()
+    if args.waveform == "lal-td":
+        # LAL NRSur7dq4 via SimInspiralChooseTDWaveform + same Tukey/FFT/epoch
+        # conditioning as the NN path. f_min=0 in lal_f_min disables LAL's
+        # Planck taper at f_min, matching gwsurrogate's f_low=0 behaviour.
+        waveform_arguments = dict(
+            duration=duration,
+            sampling_frequency=sampling_frequency,
+            reference_frequency=reference_frequency,
+            minimum_frequency=minimum_frequency,
+            lal_f_min=0.0,
+        )
+        source_model = lal_nrsur7dq4_td_frequency_domain
+    else:
+        # JAX NN surrogate. CLI --spin-convention selects spin_remap_backend.
+        #   t0   -> "t0":          cartesian spins fed directly as spins at
+        #                          the surrogate's t[0] (~-4300 M); no ODE.
+        #   fref -> "gwsurrogate": cartesian spins interpreted at reference_
+        #                          frequency and ODE-remapped to t[0] each call.
+        geo_model = NRSur7dq4NNModelGeometric()
+        spin_remap_backend = "t0" if args.spin_convention == "t0" else "gwsurrogate"
+        waveform_arguments = dict(
+            geometric_model=geo_model,
+            duration=duration,
+            sampling_frequency=sampling_frequency,
+            reference_frequency=reference_frequency,
+            spin_remap_backend=spin_remap_backend,
+        )
+        if spin_remap_backend == "gwsurrogate":
+            waveform_arguments["gwsurrogate_dyn_sur"] = LazyDynSur()
+        source_model = nrsur7dq4_nn_frequency_domain
 
     waveform_generator = bilby.gw.WaveformGenerator(
         duration=duration,
         sampling_frequency=sampling_frequency,
-        frequency_domain_source_model=nrsur7dq4_nn_frequency_domain,
+        frequency_domain_source_model=source_model,
         waveform_arguments=waveform_arguments,
     )
 
@@ -329,7 +377,7 @@ def main():
             ],
             check=True,
         )
-    elif args.spin_convention == "t0":
+    elif args.waveform == "nn" and args.spin_convention == "t0":
         print(
             "\n[NOTE] Posterior is in the t[0] spin convention. "
             "To convert to the standard f_ref convention, run:\n"

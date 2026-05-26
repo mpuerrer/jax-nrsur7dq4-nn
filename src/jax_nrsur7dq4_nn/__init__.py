@@ -27,6 +27,7 @@ from jax_nrsur7dq4_nn.bilby_source import (
     LazyDynSur,
     build_td_grid,
     init_process_gwsurrogate,
+    lal_nrsur7dq4_td_frequency_domain,
     nrsur7dq4_nn_frequency_domain,
     set_process_dyn_sur,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "forward_remap_t0_to_fref_gwsur_batch",
     "JAXGravitationalWaveTransient",
     "nrsur7dq4_nn_frequency_domain",
+    "lal_nrsur7dq4_td_frequency_domain",
     "build_td_grid",
     "set_process_dyn_sur",
     "init_process_gwsurrogate",

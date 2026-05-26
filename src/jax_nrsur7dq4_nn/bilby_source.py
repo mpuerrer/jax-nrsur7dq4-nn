@@ -418,3 +418,201 @@ def nrsur7dq4_nn_frequency_domain(
     h_cross = np.array(hc_r + 1j * hc_i)
 
     return dict(plus=h_plus, cross=h_cross)
+
+
+def _condition_td_to_fd_numpy(
+    t_raw: np.ndarray,
+    hp_raw: np.ndarray,
+    hc_raw: np.ndarray,
+    frequency_array: np.ndarray,
+    duration: float,
+    sampling_frequency: float,
+    tukey_alpha: float = 0.1,
+    post_merger: float = 2.0,
+) -> dict:
+    """Numpy mirror of the Tukey/FFT/epoch conditioning used by the JAX path.
+
+    Resamples a peak-aligned TD waveform onto :func:`build_td_grid`'s canonical
+    grid (peak at ``t = 0`` inside a ``post_merger``-second buffer), applies
+    a Tukey window, FFTs, applies the ``exp(-2πi f t_start)`` epoch correction,
+    and linearly interpolates onto bilby's ``frequency_array``.
+
+    Steps and constants exactly match :func:`nrsur7dq4_nn_frequency_domain`'s
+    post-evaluation conditioning, so any TD waveform passed through here is
+    bilby-compatible in the same frame as the NN adapter.
+
+    Parameters
+    ----------
+    t_raw : ndarray
+        Sample times [s] of the input TD. Must be peak-aligned to ``t = 0``.
+    hp_raw, hc_raw : ndarray
+        Plus/cross polarisations [strain] sampled at ``t_raw``.
+    frequency_array : ndarray
+        Target frequency grid [Hz] supplied by bilby's WaveformGenerator.
+    duration, sampling_frequency : float
+        Analysis-segment specification — must match the bilby WaveformGenerator.
+    tukey_alpha : float
+    post_merger : float
+        Post-peak buffer [s]. Default 2.0 s; same as the NN path's default.
+
+    Returns
+    -------
+    dict
+        ``{'plus': h_plus(f), 'cross': h_cross(f)}``.
+    """
+    N, dt, t_start, t_phys = build_td_grid(duration, sampling_frequency, post_merger)
+
+    hp_t = np.interp(t_phys, t_raw, hp_raw, left=0.0, right=0.0)
+    hc_t = np.interp(t_phys, t_raw, hc_raw, left=0.0, right=0.0)
+
+    w = _tukey_window(N, tukey_alpha)
+    hp_t = hp_t * w
+    hc_t = hc_t * w
+
+    freqs_fft = np.fft.rfftfreq(N, d=dt)
+    phase_corr = np.exp(-2j * np.pi * freqs_fft * t_start)
+
+    hp_f = np.fft.rfft(hp_t) * dt * phase_corr
+    hc_f = np.fft.rfft(hc_t) * dt * phase_corr
+
+    f_arr = np.asarray(frequency_array)
+    h_plus = (np.interp(f_arr, freqs_fft, hp_f.real, left=0.0, right=0.0)
+              + 1j * np.interp(f_arr, freqs_fft, hp_f.imag, left=0.0, right=0.0))
+    h_cross = (np.interp(f_arr, freqs_fft, hc_f.real, left=0.0, right=0.0)
+               + 1j * np.interp(f_arr, freqs_fft, hc_f.imag, left=0.0, right=0.0))
+
+    return dict(plus=h_plus, cross=h_cross)
+
+
+def _peak_align(t: np.ndarray, hp: np.ndarray, hc: np.ndarray) -> np.ndarray:
+    """Return a copy of ``t`` shifted so that the |h|² peak sits at t = 0."""
+    env = hp * hp + hc * hc
+    ip = int(np.argmax(env))
+    return t - t[ip]
+
+
+def lal_nrsur7dq4_td_frequency_domain(
+    frequency_array,
+    mass_1,
+    mass_2,
+    luminosity_distance,
+    a_1,
+    tilt_1,
+    phi_12,
+    a_2,
+    tilt_2,
+    phi_jl,
+    theta_jn,
+    phase,
+    **kwargs,
+):
+    """Bilby FD source model wrapping LAL ``NRSur7dq4`` via TD + custom conditioning.
+
+    Drop-in alternative to :func:`nrsur7dq4_nn_frequency_domain` that calls
+    ``lalsimulation.SimInspiralChooseTDWaveform`` with the ``NRSur7dq4``
+    approximant, peak-aligns the TD output, and feeds it through the same
+    Tukey-window + FFT + epoch-correction conditioning used by the NN adapter
+    (:func:`_condition_td_to_fd_numpy`).
+
+    Use this to compare NN-vs-NRSur posteriors with conditioning held fixed:
+    the only thing that differs between this source model and
+    :func:`nrsur7dq4_nn_frequency_domain` is the underlying TD waveform.
+    Bilby's native ``lal_binary_black_hole`` path goes through ``SimInspiralFD``
+    with Planck-taper + high-pass instead, so it conflates conditioning with
+    waveform content.
+
+    Spin convention
+    ---------------
+    Cartesian spins are interpreted at ``reference_frequency`` (LALSim
+    convention).  This is equivalent to the JAX adapter's ``"gwsurrogate"`` /
+    ``"newton"`` ``spin_remap_backend`` — for an apples-to-apples comparison,
+    run the NN side with ``spin_remap_backend="gwsurrogate"``.
+
+    Parameters
+    ----------
+    frequency_array, mass_1, mass_2, luminosity_distance, a_1, tilt_1, phi_12,
+    a_2, tilt_2, phi_jl, theta_jn, phase
+        Same as :func:`nrsur7dq4_nn_frequency_domain`.
+    **kwargs
+        Recognised keys:
+
+        ``duration``, ``sampling_frequency``, ``tukey_alpha``, ``post_merger``
+            Analysis-grid parameters; must match the bilby WaveformGenerator.
+        ``reference_frequency`` : float
+            f_ref [Hz]. Spins are defined here.
+        ``minimum_frequency`` : float
+            Analysis ``f_min`` [Hz]. Default 20.
+        ``lal_f_min`` : float
+            ``f_min`` passed to ``SimInspiralChooseTDWaveform`` [Hz]. Default
+            ``0.0``, which LAL interprets as "use the surrogate's full native
+            span and apply no Planck taper" — this matches gwsurrogate's
+            ``f_low=0`` mode and the JAX adapter's behaviour, so the only
+            difference between this source and the NN source is the underlying
+            waveform content. LAL also accepts any value above the
+            surrogate's native ``f_min`` for the requested mass/spin
+            (≈ 11 Hz for a M ~ 95 M⊙ system at moderate spin); intermediate
+            values raise a ``RuntimeError`` from LAL.
+
+    Returns
+    -------
+    dict
+        ``{'plus': h_plus(f), 'cross': h_cross(f)}`` on ``frequency_array``.
+    """
+    import lal
+    import lalsimulation as lalsim
+
+    duration = float(kwargs.get("duration", 4.0))
+    f_s = float(kwargs.get("sampling_frequency", 4096.0))
+    tukey_alpha = float(kwargs.get("tukey_alpha", 0.1))
+    post_merger = float(kwargs.get("post_merger", 2.0))
+    f_ref = float(kwargs.get("reference_frequency", 20.0))
+    f_min = float(kwargs.get("minimum_frequency", 20.0))
+    lal_f_min = float(kwargs.get("lal_f_min", 0.0))
+
+    # ── 1. Convert bilby spin parameters → Cartesian + inclination ───────
+    iota, s1x, s1y, s1z, s2x, s2y, s2z = bilby_to_lalsimulation_spins(
+        theta_jn=theta_jn,
+        phi_jl=phi_jl,
+        tilt_1=tilt_1,
+        tilt_2=tilt_2,
+        phi_12=phi_12,
+        a_1=a_1,
+        a_2=a_2,
+        mass_1=mass_1 * SOLAR_MASS_KG,
+        mass_2=mass_2 * SOLAR_MASS_KG,
+        reference_frequency=f_ref,
+        phase=phase,
+    )
+
+    # ── 2. Generate TD waveform via LAL ──────────────────────────────────
+    wfdict = lal.CreateDict()
+    approx = lalsim.GetApproximantFromString("NRSur7dq4")
+    dt = 1.0 / f_s
+    m1_kg = float(mass_1) * lal.MSUN_SI
+    m2_kg = float(mass_2) * lal.MSUN_SI
+    dist_m = float(luminosity_distance) * 1e6 * lal.PC_SI
+
+    hp_ts, hc_ts = lalsim.SimInspiralChooseTDWaveform(
+        m1_kg, m2_kg,
+        float(s1x), float(s1y), float(s1z),
+        float(s2x), float(s2y), float(s2z),
+        dist_m, float(iota), float(phase),
+        0.0, 0.0, 0.0,
+        dt, lal_f_min, f_ref, wfdict, approx,
+    )
+    hp_raw = np.asarray(hp_ts.data.data, dtype=np.float64)
+    hc_raw = np.asarray(hc_ts.data.data, dtype=np.float64)
+    epoch = hp_ts.epoch.gpsSeconds + hp_ts.epoch.gpsNanoSeconds * 1e-9
+    t_raw = epoch + np.arange(len(hp_raw)) * dt
+
+    # ── 3. Peak-align so |h|^2 peak sits at t = 0 ────────────────────────
+    t_aligned = _peak_align(t_raw, hp_raw, hc_raw)
+
+    # ── 4. Tukey + FFT + epoch correction (identical to NN adapter) ──────
+    return _condition_td_to_fd_numpy(
+        t_aligned, hp_raw, hc_raw, frequency_array,
+        duration=duration,
+        sampling_frequency=f_s,
+        tukey_alpha=tukey_alpha,
+        post_merger=post_merger,
+    )
