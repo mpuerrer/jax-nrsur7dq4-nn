@@ -3,8 +3,8 @@
 
 Supports two modes, selected via the ``mode`` key in the YAML config:
 
-  * ``injection``: inject a signal into simulated H1+L1 (zero) noise and
-    recover it.  The ``--waveform`` flag selects the recovery template:
+  * ``injection``: inject a signal into simulated zero noise across the configured 
+    detectors. and recover it.  The ``--waveform`` flag selects the recovery template:
 
       - ``nn`` (default): JAX neural-network surrogate via
         ``nrsur7dq4_nn_frequency_domain``.
@@ -34,6 +34,13 @@ Usage
 
     # CLI flags override the corresponding YAML values:
     python bilby_run_nrsur7dq4nn.py --config my_run.yaml --npoints 2000 --dlogz 0.05
+
+    # Boolean overrides work in both directions:
+    python bilby_run_nrsur7dq4nn.py --config my_run.yaml --quick
+    python bilby_run_nrsur7dq4nn.py --config my_run.yaml --no-quick
+    python bilby_run_nrsur7dq4nn.py --config my_run.yaml --no-resume
+    python bilby_run_nrsur7dq4nn.py --config my_run.yaml --post-remap
+    python bilby_run_nrsur7dq4nn.py --config my_run.yaml --no-post-remap
 """
 
 from __future__ import annotations
@@ -70,6 +77,7 @@ ntemps: 8
 L1steps: 100
 
 # ── Waveform ──────────────────────────────────────────────────────────────────
+nn_h5path: null              # path to NN surrogate h5 file; null → default path in package
 waveform: nn               # nn | lal-td
 spin_convention: t0        # t0 | fref  (ignored for lal-td)
 post_remap: false          # remap t0 posterior to f_ref after sampling
@@ -81,6 +89,7 @@ duration: 4.0              # seconds
 sampling_frequency: 4096.0 # Hz
 minimum_frequency: 20.0    # Hz
 reference_frequency: 20.0  # Hz
+psd_gap: 8.0               # seconds between end of analysis segment and start of PSD segment
 
 injection_parameters:
   mass_1: 56.0
@@ -136,13 +145,14 @@ ntemps: 8
 L1steps: 100
 
 # ── Waveform ──────────────────────────────────────────────────────────────────
+nn_h5path: null              # path to NN surrogate h5 file; null → default path in package
 waveform: nn               # nn | lal-td
 spin_convention: t0        # t0 | fref  (ignored for lal-td)
 post_remap: false          # remap t0 posterior to f_ref after sampling
 f_ref_remap_hz: null       # target f_ref for post_remap; null → reference_frequency
 
 # ── Data ──────────────────────────────────────────────────────────────────────
-event: "190521"            # passed to bilby.gw.utils.get_event_time
+event: "GW190521"          # passed to bilby.gw.utils.get_event_time
 detectors: [H1, L1, V1]
 duration: 8.0              # seconds
 sampling_frequency: 1024.0 # Hz
@@ -150,6 +160,7 @@ minimum_frequency: 11.0    # Hz
 reference_frequency: 11.0  # Hz
 roll_off: 1.0              # Tukey roll-off (seconds)
 psd_duration: 1024         # seconds of off-source data for PSD estimation
+psd_gap: 8.0               # seconds between end of analysis segment and start of PSD segment
 # start_time_offset: how far before trigger_time the analysis segment begins
 start_time_offset: 2.0     # seconds  (start_time = trigger_time - start_time_offset)
 
@@ -217,16 +228,16 @@ def main():
              "--dump-config injection > my_injection.yaml",
     )
     # CLI overrides — all optional; each overrides the YAML value when supplied.
-    parser.add_argument("--npool",   type=int,   default=None, help="Override: number of workers")
-    parser.add_argument("--sampler", choices=["dynesty", "bilby_mcmc"], default=None,
+    parser.add_argument("--npool",    type=int,   default=None, help="Override: number of workers")
+    parser.add_argument("--sampler",  choices=["dynesty", "bilby_mcmc"], default=None,
                         help="Override: sampler")
-    parser.add_argument("--npoints", type=int,   default=None, help="Override: [dynesty] live points")
-    parser.add_argument("--naccept", type=int,   default=None, help="Override: [dynesty] naccept")
-    parser.add_argument("--maxmcmc", type=int,   default=None, help="Override: [dynesty] maxmcmc")
-    parser.add_argument("--dlogz",   type=float, default=None, help="Override: [dynesty] dlogz")
-    parser.add_argument("--nsamples",type=int,   default=None, help="Override: [bilby_mcmc] nsamples")
-    parser.add_argument("--ntemps",  type=int,   default=None, help="Override: [bilby_mcmc] ntemps")
-    parser.add_argument("--L1steps", type=int,   default=None, help="Override: [bilby_mcmc] L1steps")
+    parser.add_argument("--npoints",  type=int,   default=None, help="Override: [dynesty] live points")
+    parser.add_argument("--naccept",  type=int,   default=None, help="Override: [dynesty] naccept")
+    parser.add_argument("--maxmcmc",  type=int,   default=None, help="Override: [dynesty] maxmcmc")
+    parser.add_argument("--dlogz",    type=float, default=None, help="Override: [dynesty] dlogz")
+    parser.add_argument("--nsamples", type=int,   default=None, help="Override: [bilby_mcmc] nsamples")
+    parser.add_argument("--ntemps",   type=int,   default=None, help="Override: [bilby_mcmc] ntemps")
+    parser.add_argument("--L1steps",  type=int,   default=None, help="Override: [bilby_mcmc] L1steps")
     parser.add_argument(
         "--waveform", choices=["nn", "lal-td"], default=None,
         help="Override: recovery template (nn | lal-td)",
@@ -236,15 +247,26 @@ def main():
         dest="spin_convention",
         help="Override: spin convention (t0 | fref)",
     )
-    parser.add_argument("--post-remap",    action="store_true", default=None,
-                        help="Override: remap t0 posterior to f_ref after sampling")
-    parser.add_argument("--f-ref-remap-hz", type=float, default=None,
-                        dest="f_ref_remap_hz",
-                        help="Override: target f_ref (Hz) for --post-remap")
-    parser.add_argument("--no-resume",    action="store_true", default=None,
-                        help="Override: disable resume from checkpoint")
-    parser.add_argument("--quick",        action="store_true", default=None,
-                        help="Override: fast test mode")
+    parser.add_argument(
+        "--post-remap", action=argparse.BooleanOptionalAction, default=None,
+        help="Override: remap t0 posterior to f_ref after sampling "
+             "(--no-post-remap to disable even if YAML says true)",
+    )
+    parser.add_argument(
+        "--f-ref-remap-hz", type=float, default=None,
+        dest="f_ref_remap_hz",
+        help="Override: target f_ref (Hz) for --post-remap",
+    )
+    parser.add_argument(
+        "--resume", action=argparse.BooleanOptionalAction, default=None,
+        help="Override: resume from checkpoint "
+             "(--no-resume to disable even if YAML says no_resume: false)",
+    )
+    parser.add_argument(
+        "--quick", action=argparse.BooleanOptionalAction, default=None,
+        help="Override: fast test mode "
+             "(--no-quick to disable even if YAML says quick: true)",
+    )
 
     args = parser.parse_args()
 
@@ -287,8 +309,15 @@ def main():
     spin_convention  = resolve(args.spin_convention, "spin_convention",  "t0")
     post_remap       = resolve(args.post_remap,      "post_remap",       False)
     f_ref_remap_hz   = resolve(args.f_ref_remap_hz,  "f_ref_remap_hz",   None)
-    no_resume        = resolve(args.no_resume,       "no_resume",        False)
     quick            = resolve(args.quick,           "quick",            False)
+
+    # --resume / --no-resume on the CLI maps to the YAML's no_resume key.
+    # CLI args.resume is True/False/None; YAML no_resume is kept for
+    # back-compatibility with existing config files.
+    if args.resume is not None:
+        resume = args.resume
+    else:
+        resume = not cfg_get(cfg, "no_resume", False)
 
     # Physical settings
     detectors          = cfg_get(cfg, "detectors",          ["H1", "L1"])
@@ -324,7 +353,6 @@ def main():
         dlogz    = 1.0
         nsamples = 300
         ntemps   = 4
-        npool    = 4
 
     # ── Label (spin convention suffix, waveform prefix) ───────────────────
     if waveform == "lal-td":
@@ -377,7 +405,9 @@ def main():
         )
         source_model = lal_nrsur7dq4_td_frequency_domain
     else:
-        geo_model = NRSur7dq4NNModelGeometric(h5path='/work/pi_mpuerrer_uri_edu/projects/NRSur7dq4_NN.h5')
+        nn_h5path = cfg_get(cfg, "nn_h5path", None)
+        geo_model = (NRSur7dq4NNModelGeometric(h5path=nn_h5path) if nn_h5path
+                     else NRSur7dq4NNModelGeometric())
         spin_remap_backend = "t0" if spin_convention == "t0" else "gwsurrogate"
         waveform_arguments = dict(
             geometric_model=geo_model,
@@ -423,14 +453,15 @@ def main():
         from bilby.gw.utils import get_event_time
         from gwpy.timeseries import TimeSeries
 
-        event            = cfg_get(cfg, "event")
+        event = cfg_get(cfg, "event")
         if event is None:
             print("Config must contain an 'event' key for mode=real-event.",
                   file=sys.stderr)
             sys.exit(1)
-        roll_off         = cfg_get(cfg, "roll_off",          1.0)
-        psd_duration     = cfg_get(cfg, "psd_duration",      1024)
-        start_time_offset= cfg_get(cfg, "start_time_offset", 2.0)
+        roll_off          = cfg_get(cfg, "roll_off",          1.0)
+        psd_duration      = cfg_get(cfg, "psd_duration",      1024)
+        start_time_offset = cfg_get(cfg, "start_time_offset", 2.0)
+        psd_gap           = cfg_get(cfg, "psd_gap", 8.0)
 
         trigger_time = get_event_time(str(event))
         start_time   = trigger_time - start_time_offset
@@ -439,10 +470,10 @@ def main():
         for ifo in ifos:
             print(f"Getting analysis segment data for {ifo.name}")
             analysis_data = TimeSeries.fetch_open_data(ifo.name, start_time, end_time)
-            ifo.strain_data.roll_off = roll_off
             ifo.strain_data.set_from_gwpy_timeseries(analysis_data)
+            ifo.strain_data.roll_off = roll_off
 
-        psd_start    = start_time + duration
+        psd_start    = start_time + duration + psd_gap          # gap keeps PSD comfortably off-source
         psd_end      = psd_start + psd_duration
         tukey_alpha  = 2 * roll_off / duration
         overlap      = duration / 2
@@ -536,7 +567,7 @@ def main():
         likelihood=likelihood,
         priors=priors,
         npool=npool,
-        resume=not no_resume,
+        resume=resume,
         outdir=outdir,
         label=label,
         conversion_function=bilby.gw.conversion.generate_all_bbh_parameters,

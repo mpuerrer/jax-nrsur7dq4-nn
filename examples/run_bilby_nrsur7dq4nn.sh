@@ -1,16 +1,13 @@
 #!/bin/bash
-#SBATCH --job-name=nn_gw150914
-#SBATCH --output=nn_gw150914_%j.out
-#SBATCH --error=nn_gw150914_%j.err
+#SBATCH --job-name=nn_pe
+#SBATCH --output=nn_pe_%j.out
+#SBATCH --error=nn_pe_%j.err
 #SBATCH --time=1-23:59:59
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=64
 #SBATCH --mem=64G
-#SBATCH --partition=uri-cpu,cpu,cpu-preempt
-#SBATCH --mail-type=END,FAIL
-#SBATCH --mail-user=ashwin.girish@uri.edu
-#SBATCH --account=pi_mpuerrer_uri_edu
+#SBATCH --partition=cpu,cpu-preempt
 
 # ── Usage ────────────────────────────────────────────────────────────────
 # sbatch run_bilby_nrsur7dq4nn.sh --config /path/to/config.yaml
@@ -45,4 +42,4 @@ echo "XLA_FLAGS : ${XLA_FLAGS}"
 echo "Args      : $@"
 echo ""
 
-python "${REPO_ROOT}/examples/event_pe/test_new_script/bilby_run_nrsur7dq4nn.py" "$@"
+python "${REPO_ROOT}/examples/bilby_run_nrsur7dq4nn.py" "$@"
