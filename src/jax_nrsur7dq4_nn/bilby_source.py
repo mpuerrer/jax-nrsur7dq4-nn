@@ -53,6 +53,46 @@ _MTSUN_SI: float = 4.925491025543576e-06
 _MPC_SI: float = 3.085677581491367e+22
 _C_SI: float = 299792458.0
 
+_JIT_NN_FD_PIPELINE = None
+
+
+def _get_jit_nn_fd_pipeline():
+    """Return a memoised eqx.filter_jit wrapping the entire NN→FD pipeline.
+
+    Without this, every likelihood evaluation pays per-op JAX dispatch cost
+    through the model and the post-conditioning (Tukey/FFT/interp) — a ~5×
+    slowdown vs the JIT'd benchmark path. Cached once per process so JIT
+    compilation is only paid on first call (or when static structure changes
+    — e.g. fref vs t0 backend differ in ``t_ref`` being an array vs ``None``).
+    """
+    global _JIT_NN_FD_PIPELINE
+    if _JIT_NN_FD_PIPELINE is None:
+        import equinox as eqx
+        import jax.numpy as jnp
+
+        @eqx.filter_jit
+        def _f(model, t_M_eval, sur_params, inclination, phi_ref,
+               t_ref, anchor_frame_at_tref,
+               valid_mask, amp, window, dt, t_start, freqs_fft, f_bilby):
+            hp_dim, hc_dim = model(
+                t_M_eval, sur_params,
+                inclination=inclination, phi_ref=phi_ref,
+                t_ref=t_ref, anchor_frame_at_tref=anchor_frame_at_tref,
+            )
+            hp_t = hp_dim.astype(jnp.float64) * amp * valid_mask * window
+            hc_t = hc_dim.astype(jnp.float64) * amp * valid_mask * window
+            phase_corr = jnp.exp(-2j * jnp.pi * freqs_fft * t_start)
+            hp_f = jnp.fft.rfft(hp_t) * dt * phase_corr
+            hc_f = jnp.fft.rfft(hc_t) * dt * phase_corr
+            hp_r = jnp.interp(f_bilby, freqs_fft, jnp.real(hp_f), left=0.0, right=0.0)
+            hp_i = jnp.interp(f_bilby, freqs_fft, jnp.imag(hp_f), left=0.0, right=0.0)
+            hc_r = jnp.interp(f_bilby, freqs_fft, jnp.real(hc_f), left=0.0, right=0.0)
+            hc_i = jnp.interp(f_bilby, freqs_fft, jnp.imag(hc_f), left=0.0, right=0.0)
+            return hp_r + 1j * hp_i, hc_r + 1j * hc_i
+
+        _JIT_NN_FD_PIPELINE = _f
+    return _JIT_NN_FD_PIPELINE
+
 class LazyDynSur:
     """Picklable lazy-loading proxy for gwsurrogate's dynamics surrogate.
 
@@ -384,38 +424,29 @@ def nrsur7dq4_nn_frequency_domain(
     t_ref_M = _remap_info["t_ref"]
     anchor_frame = t_ref_M is not None
 
-    hp_dim, hc_dim = geometric_model(
-        t_M_eval, sur_params, inclination=iota, phi_ref=phase,
-        t_ref=t_ref_M, anchor_frame_at_tref=anchor_frame,
-    )
-
-    # ── 3. Physical amplitude scaling + mask + window ────────────────────
+    # ── 3-5. JIT'd block: model eval → amp/mask/window → FFT → interp ──
+    # Pre-build all dynamic JAX arrays so eqx.filter_jit treats them as
+    # dynamic (Python floats would be static and trigger a recompile per
+    # likelihood evaluation).
     amp = M_total_sec * _C_SI / (luminosity_distance * _MPC_SI)
-    hp_t = hp_dim.astype(jnp.float64) * amp * valid_mask
-    hc_t = hc_dim.astype(jnp.float64) * amp * valid_mask
-
     window = jnp.array(_tukey_window(N, tukey_alpha), dtype=jnp.float64)
-    hp_t = hp_t * window
-    hc_t = hc_t * window
-
-    # ── 4. FFT + normalisation + phase correction ────────────────────────
-    freqs_fft = np.fft.rfftfreq(N, d=dt)
-    phase_corr = jnp.exp(-2j * jnp.pi * jnp.array(freqs_fft, dtype=jnp.float64) * t_start)
-
-    hp_f = jnp.fft.rfft(hp_t) * dt * phase_corr
-    hc_f = jnp.fft.rfft(hc_t) * dt * phase_corr
-
-    # ── 5. Interpolate onto bilby's frequency_array ──────────────────────
-    f_fft = jnp.array(freqs_fft, dtype=jnp.float64)
+    freqs_fft = jnp.array(np.fft.rfftfreq(N, d=dt), dtype=jnp.float64)
     f_bilby = jnp.array(frequency_array, dtype=jnp.float64)
 
-    hp_r = jnp.interp(f_bilby, f_fft, jnp.real(hp_f), left=0.0, right=0.0)
-    hp_i = jnp.interp(f_bilby, f_fft, jnp.imag(hp_f), left=0.0, right=0.0)
-    hc_r = jnp.interp(f_bilby, f_fft, jnp.real(hc_f), left=0.0, right=0.0)
-    hc_i = jnp.interp(f_bilby, f_fft, jnp.imag(hc_f), left=0.0, right=0.0)
-
-    h_plus = np.array(hp_r + 1j * hp_i)
-    h_cross = np.array(hc_r + 1j * hc_i)
+    h_plus_j, h_cross_j = _get_jit_nn_fd_pipeline()(
+        geometric_model, t_M_eval, sur_params,
+        jnp.asarray(iota, dtype=jnp.float64),
+        jnp.asarray(phase, dtype=jnp.float64),
+        t_ref_M, anchor_frame,
+        valid_mask,
+        jnp.asarray(amp, dtype=jnp.float64),
+        window,
+        jnp.asarray(dt, dtype=jnp.float64),
+        jnp.asarray(t_start, dtype=jnp.float64),
+        freqs_fft, f_bilby,
+    )
+    h_plus = np.array(h_plus_j)
+    h_cross = np.array(h_cross_j)
 
     return dict(plus=h_plus, cross=h_cross)
 
