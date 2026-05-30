@@ -83,6 +83,11 @@ spin_convention: t0        # t0 | fref  (ignored for lal-td)
 post_remap: false          # remap t0 posterior to f_ref after sampling
 f_ref_remap_hz: null       # target f_ref for post_remap; null → reference_frequency
 
+# Inject with a different template than recovery (injection mode only).
+# null → use the recovery template (default).
+injection_waveform: null         # null | nn | lal-td
+injection_spin_convention: t0    # t0 | fref  (used only when injection_waveform: nn)
+
 # ── Data / signal ─────────────────────────────────────────────────────────────
 detectors: [H1, L1]
 duration: 4.0              # seconds
@@ -115,6 +120,11 @@ chirp_mass_min: 20.0
 chirp_mass_max: 100.0
 luminosity_distance_min: 10.0
 luminosity_distance_max: 2000.0
+
+# Pin all parameters except chirp_mass, geocent_time, phase to injection values
+# (uses DeltaFunction for dynesty; narrow Uniform for bilby_mcmc).
+# Useful for diagnostic 3-way (NN-fref / NN-t0+remap / LAL-TD) experiments.
+pin_mode: none             # none | chirp-time-phase
 
 # ── Misc ──────────────────────────────────────────────────────────────────────
 no_resume: false
@@ -267,6 +277,24 @@ def main():
         help="Override: fast test mode "
              "(--no-quick to disable even if YAML says quick: true)",
     )
+    parser.add_argument(
+        "--pin-mode", choices=["none", "chirp-time-phase"], default=None,
+        dest="pin_mode",
+        help="Override: pin all params except chirp_mass / geocent_time / "
+             "phase to injection values (injection mode only).",
+    )
+    parser.add_argument(
+        "--injection-waveform", choices=["nn", "lal-td"], default=None,
+        dest="injection_waveform",
+        help="Override: template used to generate the injection signal "
+             "(injection mode only). Defaults to the recovery template.",
+    )
+    parser.add_argument(
+        "--injection-spin-convention", choices=["t0", "fref"], default=None,
+        dest="injection_spin_convention",
+        help="Override: spin convention for injection_waveform=nn "
+             "(ignored otherwise).",
+    )
 
     args = parser.parse_args()
 
@@ -310,6 +338,9 @@ def main():
     post_remap       = resolve(args.post_remap,      "post_remap",       False)
     f_ref_remap_hz   = resolve(args.f_ref_remap_hz,  "f_ref_remap_hz",   None)
     quick            = resolve(args.quick,           "quick",            False)
+    pin_mode         = resolve(args.pin_mode,        "pin_mode",         "none")
+    injection_waveform        = resolve(args.injection_waveform,        "injection_waveform",        None)
+    injection_spin_convention = resolve(args.injection_spin_convention, "injection_spin_convention", "t0")
 
     # --resume / --no-resume on the CLI maps to the YAML's no_resume key.
     # CLI args.resume is True/False/None; YAML no_resume is kept for
@@ -346,6 +377,25 @@ def main():
             sys.exit(1)
         # spin_convention is silently ignored for the LAL TD path
 
+    if pin_mode not in ("none", "chirp-time-phase"):
+        print(f"Error: pin_mode must be 'none' or 'chirp-time-phase', got: "
+              f"{pin_mode!r}", file=sys.stderr)
+        sys.exit(1)
+    if pin_mode != "none" and mode != "injection":
+        print("Error: pin_mode is only supported in injection mode "
+              "(injection_parameters needed as truth values).", file=sys.stderr)
+        sys.exit(1)
+
+    if injection_waveform is not None:
+        if mode != "injection":
+            print("Error: injection_waveform is only meaningful in injection "
+                  "mode.", file=sys.stderr)
+            sys.exit(1)
+        if injection_waveform not in ("nn", "lal-td"):
+            print(f"Error: injection_waveform must be 'nn' or 'lal-td', got: "
+                  f"{injection_waveform!r}", file=sys.stderr)
+            sys.exit(1)
+
     if quick:
         npoints  = 100
         naccept  = 20
@@ -359,6 +409,15 @@ def main():
         label = f"{label_base}_lal_td"
     else:
         label = f"{label_base}_{spin_convention}"
+
+    if pin_mode == "chirp-time-phase":
+        label = f"{label}_pinned_mctp"
+
+    if injection_waveform is not None and injection_waveform != waveform:
+        inj_tag = injection_waveform.replace("-", "")
+        if injection_waveform == "nn":
+            inj_tag = f"nn_{injection_spin_convention}"
+        label = f"{label}_inj_{inj_tag}"
 
     # ── Import heavy dependencies (after forkserver is already running) ───
     import jax
@@ -395,37 +454,47 @@ def main():
         pass
 
     # ── Waveform / source model ───────────────────────────────────────────
-    if waveform == "lal-td":
-        waveform_arguments = dict(
+    def _build_wfg(wf_kind: str, spin_conv: str):
+        """Build a bilby WaveformGenerator for ``wf_kind`` ('nn' | 'lal-td')."""
+        if wf_kind == "lal-td":
+            wfa = dict(
+                duration=duration,
+                sampling_frequency=sampling_frequency,
+                reference_frequency=reference_frequency,
+                minimum_frequency=minimum_frequency,
+                lal_f_min=0.0,
+            )
+            src = lal_nrsur7dq4_td_frequency_domain
+        else:
+            nn_h5path = cfg_get(cfg, "nn_h5path", None)
+            geo = (NRSur7dq4NNModelGeometric(h5path=nn_h5path) if nn_h5path
+                   else NRSur7dq4NNModelGeometric())
+            backend = "t0" if spin_conv == "t0" else "gwsurrogate"
+            wfa = dict(
+                geometric_model=geo,
+                duration=duration,
+                sampling_frequency=sampling_frequency,
+                reference_frequency=reference_frequency,
+                spin_remap_backend=backend,
+            )
+            if backend == "gwsurrogate":
+                wfa["gwsurrogate_dyn_sur"] = LazyDynSur()
+            src = nrsur7dq4_nn_frequency_domain
+        return bilby.gw.WaveformGenerator(
             duration=duration,
             sampling_frequency=sampling_frequency,
-            reference_frequency=reference_frequency,
-            minimum_frequency=minimum_frequency,
-            lal_f_min=0.0,
+            frequency_domain_source_model=src,
+            waveform_arguments=wfa,
         )
-        source_model = lal_nrsur7dq4_td_frequency_domain
-    else:
-        nn_h5path = cfg_get(cfg, "nn_h5path", None)
-        geo_model = (NRSur7dq4NNModelGeometric(h5path=nn_h5path) if nn_h5path
-                     else NRSur7dq4NNModelGeometric())
-        spin_remap_backend = "t0" if spin_convention == "t0" else "gwsurrogate"
-        waveform_arguments = dict(
-            geometric_model=geo_model,
-            duration=duration,
-            sampling_frequency=sampling_frequency,
-            reference_frequency=reference_frequency,
-            spin_remap_backend=spin_remap_backend,
-        )
-        if spin_remap_backend == "gwsurrogate":
-            waveform_arguments["gwsurrogate_dyn_sur"] = LazyDynSur()
-        source_model = nrsur7dq4_nn_frequency_domain
 
-    waveform_generator = bilby.gw.WaveformGenerator(
-        duration=duration,
-        sampling_frequency=sampling_frequency,
-        frequency_domain_source_model=source_model,
-        waveform_arguments=waveform_arguments,
-    )
+    waveform_generator = _build_wfg(waveform, spin_convention)
+
+    if injection_waveform is None or injection_waveform == waveform:
+        injection_waveform_generator = waveform_generator
+    else:
+        injection_waveform_generator = _build_wfg(
+            injection_waveform, injection_spin_convention,
+        )
 
     # ── Interferometers ───────────────────────────────────────────────────
     ifos = bilby.gw.detector.InterferometerList(detectors)
@@ -443,7 +512,7 @@ def main():
             start_time=injection_parameters["geocent_time"] - duration + 2.0,
         )
         ifos.inject_signal(
-            waveform_generator=waveform_generator,
+            waveform_generator=injection_waveform_generator,
             parameters=injection_parameters,
         )
         trigger_time = injection_parameters["geocent_time"]
@@ -554,6 +623,52 @@ def main():
             priors[key] = bilby.core.prior.Uniform(
                 minimum=v - half_width, maximum=v + half_width, name=key,
             )
+
+    if pin_mode == "chirp-time-phase":
+        # Pin every PE parameter except chirp_mass, geocent_time, phase to its
+        # injection truth.  Use DeltaFunction with dynesty (handled cleanly)
+        # and narrow Uniform with bilby_mcmc (DeltaFunction breaks the chain
+        # diagnostic histogram, and too-narrow Uniforms stall the adaptive
+        # proposal — see the `quick` block above).
+        m1 = float(injection_parameters["mass_1"])
+        m2 = float(injection_parameters["mass_2"])
+        if m2 > m1:
+            m1, m2 = m2, m1
+        truth_mass_ratio = m2 / m1
+
+        truths = {
+            "mass_ratio":          truth_mass_ratio,
+            "a_1":                 float(injection_parameters["a_1"]),
+            "a_2":                 float(injection_parameters["a_2"]),
+            "tilt_1":              float(injection_parameters["tilt_1"]),
+            "tilt_2":              float(injection_parameters["tilt_2"]),
+            "phi_12":              float(injection_parameters["phi_12"]),
+            "phi_jl":              float(injection_parameters["phi_jl"]),
+            "theta_jn":            float(injection_parameters["theta_jn"]),
+            "luminosity_distance": float(injection_parameters["luminosity_distance"]),
+            "ra":                  float(injection_parameters["ra"]),
+            "dec":                 float(injection_parameters["dec"]),
+            "psi":                 float(injection_parameters["psi"]),
+        }
+
+        if sampler == "dynesty":
+            for key, v in truths.items():
+                priors[key] = bilby.core.prior.DeltaFunction(peak=v, name=key)
+        else:  # bilby_mcmc — narrow Uniform around truth
+            half_widths = dict(
+                mass_ratio=0.01,
+                a_1=0.01, a_2=0.01,
+                tilt_1=0.05, tilt_2=0.05,
+                phi_12=0.05, phi_jl=0.05,
+                theta_jn=0.05,
+                luminosity_distance=20.0,
+                ra=0.02, dec=0.02, psi=0.05,
+            )
+            for key, v in truths.items():
+                hw = half_widths[key]
+                priors[key] = bilby.core.prior.Uniform(
+                    minimum=v - hw, maximum=v + hw, name=key,
+                )
 
     # ── Likelihood ────────────────────────────────────────────────────────
     likelihood = bilby.gw.GravitationalWaveTransient(
