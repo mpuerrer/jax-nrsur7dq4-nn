@@ -53,45 +53,52 @@ _MTSUN_SI: float = 4.925491025543576e-06
 _MPC_SI: float = 3.085677581491367e+22
 _C_SI: float = 299792458.0
 
-_JIT_NN_FD_PIPELINE = None
+_JIT_NN_FD_PIPELINE_CACHE: dict = {}
 
 
-def _get_jit_nn_fd_pipeline():
+def _get_jit_nn_fd_pipeline(model):
     """Return a memoised eqx.filter_jit wrapping the entire NN→FD pipeline.
 
-    Without this, every likelihood evaluation pays per-op JAX dispatch cost
-    through the model and the post-conditioning (Tukey/FFT/interp) — a ~5×
-    slowdown vs the JIT'd benchmark path. Cached once per process so JIT
-    compilation is only paid on first call (or when static structure changes
-    — e.g. fref vs t0 backend differ in ``t_ref`` being an array vs ``None``).
+    The model is **captured in closure**, not passed as an argument. Passing
+    an equinox Module as a JIT arg makes its ~50+ weight tensors dynamic
+    inputs, and the per-call binding/dispatch cost on CPU is huge (≳10×
+    slower than the captured-closure form). Capturing bakes the weights into
+    the trace as constants, matching the benchmark path.
+
+    Cached per ``id(model)`` — typically one entry per process for the
+    lifetime of a PE run. Different models (or freshly reloaded ones) get
+    their own JIT'd function and their own compilation.
     """
-    global _JIT_NN_FD_PIPELINE
-    if _JIT_NN_FD_PIPELINE is None:
-        import equinox as eqx
-        import jax.numpy as jnp
+    key = id(model)
+    cached = _JIT_NN_FD_PIPELINE_CACHE.get(key)
+    if cached is not None:
+        return cached
 
-        @eqx.filter_jit
-        def _f(model, t_M_eval, sur_params, inclination, phi_ref,
-               t_ref, anchor_frame_at_tref,
-               valid_mask, amp, window, dt, t_start, freqs_fft, f_bilby):
-            hp_dim, hc_dim = model(
-                t_M_eval, sur_params,
-                inclination=inclination, phi_ref=phi_ref,
-                t_ref=t_ref, anchor_frame_at_tref=anchor_frame_at_tref,
-            )
-            hp_t = hp_dim.astype(jnp.float64) * amp * valid_mask * window
-            hc_t = hc_dim.astype(jnp.float64) * amp * valid_mask * window
-            phase_corr = jnp.exp(-2j * jnp.pi * freqs_fft * t_start)
-            hp_f = jnp.fft.rfft(hp_t) * dt * phase_corr
-            hc_f = jnp.fft.rfft(hc_t) * dt * phase_corr
-            hp_r = jnp.interp(f_bilby, freqs_fft, jnp.real(hp_f), left=0.0, right=0.0)
-            hp_i = jnp.interp(f_bilby, freqs_fft, jnp.imag(hp_f), left=0.0, right=0.0)
-            hc_r = jnp.interp(f_bilby, freqs_fft, jnp.real(hc_f), left=0.0, right=0.0)
-            hc_i = jnp.interp(f_bilby, freqs_fft, jnp.imag(hc_f), left=0.0, right=0.0)
-            return hp_r + 1j * hp_i, hc_r + 1j * hc_i
+    import equinox as eqx
+    import jax.numpy as jnp
 
-        _JIT_NN_FD_PIPELINE = _f
-    return _JIT_NN_FD_PIPELINE
+    @eqx.filter_jit
+    def _f(t_M_eval, sur_params, inclination, phi_ref,
+           t_ref, anchor_frame_at_tref,
+           valid_mask, amp, window, dt, t_start, freqs_fft, f_bilby):
+        hp_dim, hc_dim = model(
+            t_M_eval, sur_params,
+            inclination=inclination, phi_ref=phi_ref,
+            t_ref=t_ref, anchor_frame_at_tref=anchor_frame_at_tref,
+        )
+        hp_t = hp_dim.astype(jnp.float64) * amp * valid_mask * window
+        hc_t = hc_dim.astype(jnp.float64) * amp * valid_mask * window
+        phase_corr = jnp.exp(-2j * jnp.pi * freqs_fft * t_start)
+        hp_f = jnp.fft.rfft(hp_t) * dt * phase_corr
+        hc_f = jnp.fft.rfft(hc_t) * dt * phase_corr
+        hp_r = jnp.interp(f_bilby, freqs_fft, jnp.real(hp_f), left=0.0, right=0.0)
+        hp_i = jnp.interp(f_bilby, freqs_fft, jnp.imag(hp_f), left=0.0, right=0.0)
+        hc_r = jnp.interp(f_bilby, freqs_fft, jnp.real(hc_f), left=0.0, right=0.0)
+        hc_i = jnp.interp(f_bilby, freqs_fft, jnp.imag(hc_f), left=0.0, right=0.0)
+        return hp_r + 1j * hp_i, hc_r + 1j * hc_i
+
+    _JIT_NN_FD_PIPELINE_CACHE[key] = _f
+    return _f
 
 class LazyDynSur:
     """Picklable lazy-loading proxy for gwsurrogate's dynamics surrogate.
@@ -433,8 +440,8 @@ def nrsur7dq4_nn_frequency_domain(
     freqs_fft = jnp.array(np.fft.rfftfreq(N, d=dt), dtype=jnp.float64)
     f_bilby = jnp.array(frequency_array, dtype=jnp.float64)
 
-    h_plus_j, h_cross_j = _get_jit_nn_fd_pipeline()(
-        geometric_model, t_M_eval, sur_params,
+    h_plus_j, h_cross_j = _get_jit_nn_fd_pipeline(geometric_model)(
+        t_M_eval, sur_params,
         jnp.asarray(iota, dtype=jnp.float64),
         jnp.asarray(phase, dtype=jnp.float64),
         t_ref_M, anchor_frame,
