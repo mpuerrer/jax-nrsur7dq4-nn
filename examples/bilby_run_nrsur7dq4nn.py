@@ -76,6 +76,12 @@ nsamples: 1000
 ntemps: 8
 L1steps: 100
 
+# Likelihood backend. 'gpu-batcher' batches log_L across all dynesty
+# workers on a single GPU server (nn + spin_convention=t0 only).
+likelihood_backend: bilby-cpu     # bilby-cpu | gpu-batcher
+gpu_batch_window_ms: 2.0          # gpu-batcher: time window to fill a batch (ms)
+gpu_max_batch: 64                 # gpu-batcher: max batch per JIT call
+
 # ── Waveform ──────────────────────────────────────────────────────────────────
 nn_h5path: null              # path to NN surrogate h5 file; null → default path in package
 waveform: nn               # nn | lal-td
@@ -153,6 +159,12 @@ dlogz: 0.1
 nsamples: 1000
 ntemps: 8
 L1steps: 100
+
+# Likelihood backend. 'gpu-batcher' batches log_L across all dynesty
+# workers on a single GPU server (nn + spin_convention=t0 only).
+likelihood_backend: bilby-cpu     # bilby-cpu | gpu-batcher
+gpu_batch_window_ms: 2.0          # gpu-batcher: time window to fill a batch (ms)
+gpu_max_batch: 64                 # gpu-batcher: max batch per JIT call
 
 # ── Waveform ──────────────────────────────────────────────────────────────────
 nn_h5path: null              # path to NN surrogate h5 file; null → default path in package
@@ -295,6 +307,23 @@ def main():
         help="Override: spin convention for injection_waveform=nn "
              "(ignored otherwise).",
     )
+    parser.add_argument(
+        "--likelihood-backend", choices=["bilby-cpu", "gpu-batcher"],
+        default=None, dest="likelihood_backend",
+        help="Override: 'bilby-cpu' (default) runs bilby's Python "
+             "log_L per worker; 'gpu-batcher' ships params to a single "
+             "GPU server that batches across workers (nn-t0 only).",
+    )
+    parser.add_argument(
+        "--gpu-batch-window-ms", type=float, default=None,
+        dest="gpu_batch_window_ms",
+        help="Override: [gpu-batcher] time window to fill a batch (ms).",
+    )
+    parser.add_argument(
+        "--gpu-max-batch", type=int, default=None,
+        dest="gpu_max_batch",
+        help="Override: [gpu-batcher] max batch size per JIT call.",
+    )
 
     args = parser.parse_args()
 
@@ -341,6 +370,9 @@ def main():
     pin_mode         = resolve(args.pin_mode,        "pin_mode",         "none")
     injection_waveform        = resolve(args.injection_waveform,        "injection_waveform",        None)
     injection_spin_convention = resolve(args.injection_spin_convention, "injection_spin_convention", "t0")
+    likelihood_backend        = resolve(args.likelihood_backend,        "likelihood_backend",        "bilby-cpu")
+    gpu_batch_window_ms       = resolve(args.gpu_batch_window_ms,       "gpu_batch_window_ms",       2.0)
+    gpu_max_batch             = resolve(args.gpu_max_batch,             "gpu_max_batch",             64)
 
     # --resume / --no-resume on the CLI maps to the YAML's no_resume key.
     # CLI args.resume is True/False/None; YAML no_resume is kept for
@@ -671,11 +703,40 @@ def main():
                 )
 
     # ── Likelihood ────────────────────────────────────────────────────────
-    likelihood = bilby.gw.GravitationalWaveTransient(
-        interferometers=ifos,
-        waveform_generator=waveform_generator,
-        priors=priors,
-    )
+    gpu_server_proc = None
+    gpu_server_request_q = None
+    if likelihood_backend == "gpu-batcher":
+        if waveform != "nn" or spin_convention != "t0":
+            raise ValueError(
+                "likelihood_backend=gpu-batcher requires waveform=nn and "
+                f"spin_convention=t0; got waveform={waveform!r}, "
+                f"spin_convention={spin_convention!r}."
+            )
+        from jax_nrsur7dq4_nn.gpu_likelihood_proxy import make_gpu_likelihood_pool
+        gpu_log_path = os.path.join(outdir, f"{label}_gpu_server.log")
+        os.makedirs(outdir, exist_ok=True)
+        print(f"[gpu-batcher] starting GPU server "
+              f"(batch_window_ms={gpu_batch_window_ms}, "
+              f"max_batch={gpu_max_batch}, log={gpu_log_path})",
+              file=sys.stderr)
+        gpu_server_proc, gpu_server_request_q, _gpu_mgr, likelihood = (
+            make_gpu_likelihood_pool(
+                interferometers=ifos,
+                duration=duration,
+                sampling_frequency=sampling_frequency,
+                reference_frequency=reference_frequency,
+                spin_remap_backend="t0",
+                batch_window_s=gpu_batch_window_ms / 1000.0,
+                max_batch=gpu_max_batch,
+                log_path=gpu_log_path,
+            )
+        )
+    else:
+        likelihood = bilby.gw.GravitationalWaveTransient(
+            interferometers=ifos,
+            waveform_generator=waveform_generator,
+            priors=priors,
+        )
 
     # ── Sampling ──────────────────────────────────────────────────────────
     common_kwargs = dict(
@@ -690,32 +751,41 @@ def main():
     if mode == "injection":
         common_kwargs["injection_parameters"] = injection_parameters
 
-    if sampler == "dynesty":
-        result = bilby.run_sampler(
-            sampler="dynesty",
-            npoints=npoints,
-            sample="acceptance-walk",
-            naccept=naccept,
-            maxmcmc=maxmcmc,
-            dlogz=dlogz,
-            **common_kwargs,
-        )
-    else:  # bilby_mcmc
-        result = bilby.run_sampler(
-            sampler="bilby_mcmc",
-            nsamples=nsamples,
-            ntemps=ntemps,
-            L1steps=L1steps,
-            printdt=60,
-            check_point_delta_t=600,
-            **common_kwargs,
-        )
+    try:
+        if sampler == "dynesty":
+            result = bilby.run_sampler(
+                sampler="dynesty",
+                npoints=npoints,
+                sample="acceptance-walk",
+                naccept=naccept,
+                maxmcmc=maxmcmc,
+                dlogz=dlogz,
+                **common_kwargs,
+            )
+        else:  # bilby_mcmc
+            result = bilby.run_sampler(
+                sampler="bilby_mcmc",
+                nsamples=nsamples,
+                ntemps=ntemps,
+                L1steps=L1steps,
+                printdt=60,
+                check_point_delta_t=600,
+                **common_kwargs,
+            )
+    finally:
+        if gpu_server_proc is not None:
+            from jax_nrsur7dq4_nn.gpu_likelihood_server import stop_gpu_server
+            print("[gpu-batcher] shutting down GPU server", file=sys.stderr)
+            stop_gpu_server(gpu_server_proc, gpu_server_request_q, timeout=30.0)
 
     # Strip the non-serializable JAX model from metadata so bilby can save
-    # as JSON (portable across astropy / dill versions).
-    wf_args = result.meta_data["likelihood"]["waveform_arguments"]
-    wf_args.pop("geometric_model", None)
-    wf_args.pop("gwsurrogate_dyn_sur", None)
+    # as JSON (portable across astropy / dill versions). The gpu-batcher
+    # proxy has no waveform_generator, so the entry may be absent.
+    lk_meta = result.meta_data.get("likelihood", {})
+    wf_args = lk_meta.get("waveform_arguments")
+    if wf_args is not None:
+        wf_args.pop("geometric_model", None)
+        wf_args.pop("gwsurrogate_dyn_sur", None)
     result.save_to_file(extension="json")
 
     ifos.to_pickle(outdir=outdir, label=label)
