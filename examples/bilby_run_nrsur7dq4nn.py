@@ -751,7 +751,19 @@ def main():
         resume=resume,
         outdir=outdir,
         label=label,
-        conversion_function=bilby.gw.conversion.generate_all_bbh_parameters,
+        # For the GPU-batcher path the likelihood is a GPULikelihoodProxy which
+        # does not implement waveform_generator, compute_snrs, or
+        # compute_per_detector_log_likelihood.  Pass likelihood=None to the
+        # conversion function so bilby skips those post-processing steps.
+        # SNR / per-detector Bayes factors are left blank in the result file;
+        # evidence and posteriors are unaffected.
+        conversion_function=(
+            (lambda s, likelihood=None, priors=None, npool=1:
+             bilby.gw.conversion.generate_all_bbh_parameters(
+                 s, likelihood=None, priors=priors, npool=npool))
+            if likelihood_backend == "gpu-batcher"
+            else bilby.gw.conversion.generate_all_bbh_parameters
+        ),
     )
     if mode == "injection":
         common_kwargs["injection_parameters"] = injection_parameters
