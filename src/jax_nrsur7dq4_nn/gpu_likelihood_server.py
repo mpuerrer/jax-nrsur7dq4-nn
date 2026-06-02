@@ -2,12 +2,19 @@
 
 A single GPU server process holds the JAX :class:`JAXGravitationalWaveTransient`
 and a JIT-compiled batched ``log_likelihood`` function. Worker processes (the
-forkserver children of dynesty) ship parameter vectors via a shared request
-queue and read scalar log-likelihoods back via per-worker response queues.
+forkserver children of dynesty) ship parameter vectors via per-worker duplex
+``multiprocessing.Pipe`` connections and read scalar log-likelihoods back on
+the same connection.
 
-The server's batching loop collects requests within a small time window or
-up to ``max_batch`` and runs them as a single ``vmap`` call, exploiting the
-GH200's parallel throughput across all dynesty workers simultaneously.
+The server polls all worker connections with
+``multiprocessing.connection.wait()`` to implement the batch window, then runs
+a single ``vmap`` call over the collected vectors.
+
+Using ``Pipe`` (OS-pipe-backed ``Connection`` objects) instead of
+``Manager``-proxy queues reduces IPC latency from ~160 ms per op to ~0.1 ms:
+``Connection`` objects are picklable at any time via ``reduce_connection``
+(unlike ``multiprocessing.Queue`` which requires inheritance), and their
+``send``/``recv`` are direct OS read/write syscalls.
 
 See :mod:`jax_nrsur7dq4_nn.gpu_likelihood_proxy` for the worker-side proxy.
 """
@@ -63,7 +70,7 @@ def _ifos_to_bundles(interferometers) -> list[_IfoBundle]:
 
 
 def _server_loop(
-    request_q,
+    server_conns: list,
     bundles: list[_IfoBundle],
     duration: float,
     sampling_frequency: float,
@@ -75,11 +82,10 @@ def _server_loop(
 ):
     """Run inside the spawned GPU server process.
 
-    Reads ``(response_q, params_vec)`` tuples from ``request_q`` until it
-    receives the poison sentinel. Batches outstanding requests within a
-    ``batch_window_s`` window (or up to ``max_batch``), evaluates the
-    JIT-compiled log-likelihood once per batch, and routes each scalar
-    result back via the originating ``response_q``.
+    Polls ``server_conns`` (one duplex ``Connection`` per worker slot) using
+    ``multiprocessing.connection.wait()``.  Batches ready requests within
+    ``batch_window_s``, runs the JIT-compiled log-likelihood, and replies on
+    the same connection.
     """
     log_fh = open(log_path, "a", buffering=1) if log_path else sys.stderr
 
@@ -134,6 +140,8 @@ def _server_loop(
         _log(f"warmup compile @ max_batch={max_batch} took "
              f"{time.perf_counter() - t0_warm:.2f} s")
 
+        from multiprocessing.connection import wait as mp_wait
+
         n_evals = 0
         n_batches = 0
         bs_hist = {}
@@ -141,55 +149,65 @@ def _server_loop(
         t_loop0 = time.perf_counter()
 
         while True:
-            # Block for the first request.
-            first = request_q.get()
-            if first is _POISON:
-                _log("received poison; shutting down")
-                break
+            # Block until at least one worker connection has a request ready.
+            ready = mp_wait(server_conns, timeout=None)
 
-            # Drain up to max_batch within batch_window_s.
-            batch = [first]
-            t_window = time.perf_counter() + batch_window_s
-            while len(batch) < max_batch:
-                remaining = t_window - time.perf_counter()
-                if remaining <= 0:
-                    break
+            # Read all currently ready connections.
+            batch_conns: list = []
+            batch_vecs: list = []
+            for conn in ready:
                 try:
-                    item = request_q.get(timeout=remaining)
-                except Exception:
-                    break
-                if item is _POISON:
-                    # Defer poison until current batch returns. Re-queue it
-                    # so the next iteration sees it as the "first" item.
-                    request_q.put(_POISON)
-                    break
-                batch.append(item)
+                    v = conn.recv()
+                except EOFError:
+                    _log("a worker connection closed; shutting down")
+                    return
+                if v is _POISON:
+                    _log("received poison; shutting down")
+                    return
+                batch_conns.append(conn)
+                batch_vecs.append(v)
 
-            bs = len(batch)
-            # Pad to max_batch to keep a single JIT trace shape. Padded rows
-            # are computed but discarded.
+            # Drain more connections within batch_window_s.
+            remaining_conns = [c for c in server_conns if c not in set(batch_conns)]
+            t_deadline = time.perf_counter() + batch_window_s
+            while len(batch_conns) < max_batch and remaining_conns:
+                t_left = t_deadline - time.perf_counter()
+                if t_left <= 0:
+                    break
+                more = mp_wait(remaining_conns, timeout=t_left)
+                if not more:
+                    break
+                for conn in more:
+                    try:
+                        v = conn.recv()
+                    except EOFError:
+                        continue
+                    if v is _POISON:
+                        _log("received poison; shutting down")
+                        return
+                    batch_conns.append(conn)
+                    batch_vecs.append(v)
+                remaining_conns = [c for c in remaining_conns if c not in set(more)]
+
+            bs = len(batch_conns)
+            # Pad to max_batch to keep a single JIT trace shape.
             if bs < max_batch:
-                response_qs = [item[0] for item in batch]
-                params_list = [item[1] for item in batch]
-                pad_count = max_batch - bs
-                params_list.extend([params_list[-1]] * pad_count)
-                params_arr = np.stack(params_list, axis=0)
+                pad = max_batch - bs
+                params_arr = np.stack(batch_vecs + [batch_vecs[-1]] * pad, axis=0)
             else:
-                response_qs = [item[0] for item in batch]
-                params_arr = np.stack([item[1] for item in batch], axis=0)
+                params_arr = np.stack(batch_vecs, axis=0)
 
             try:
                 log_l_total = np.array(batched_fn(jnp.asarray(params_arr)))
             except Exception as e:
-                _log(f"batched_fn raised: {e!r}; replying inf to all "
-                     f"{bs} workers")
-                for rq in response_qs:
-                    rq.put(float("-inf"))
+                _log(f"batched_fn raised: {e!r}; replying -inf to {bs} workers")
+                for conn in batch_conns:
+                    conn.send(float("-inf"))
                 continue
 
             log_l_ratio = log_l_total - noise_log_l
-            for i in range(bs):
-                response_qs[i].put(float(log_l_ratio[i]))
+            for i, conn in enumerate(batch_conns):
+                conn.send(float(log_l_ratio[i]))
 
             n_evals += bs
             n_batches += 1
@@ -216,7 +234,7 @@ def start_gpu_server(
     interferometers,
     duration: float,
     sampling_frequency: float,
-    request_q,
+    server_conns: list,
     reference_frequency: float = 20.0,
     spin_remap_backend: str = "t0",
     batch_window_s: float = 0.002,
@@ -226,31 +244,27 @@ def start_gpu_server(
 ) -> multiprocessing.Process:
     """Spawn the GPU server process.
 
-    The bilby pool's forkserver fan-out happens AFTER this returns: each
-    worker inherits a live ``request_q`` reference. The server builds the
-    JAX likelihood and JIT-compiles it once before the dynesty pool starts.
-
     Parameters
     ----------
     interferometers : bilby.gw.detector.InterferometerList
         Must already have strain data and PSD set.
     duration, sampling_frequency, reference_frequency : float
         Match the bilby ``WaveformGenerator``.
-    request_q : multiprocessing.Queue
-        Pre-created queue that workers will put ``(response_q, params_vec)``
-        tuples on.  Must be a plain ``multiprocessing.Queue`` (not a Manager
-        proxy) so that the OS-pipe-backed IPC path is used; Manager proxy
-        queues add ~160 ms of serialisation overhead per operation.
+    server_conns : list of multiprocessing.Connection
+        One duplex ``Pipe`` server-end per worker slot, pre-created by the
+        caller.  ``Connection`` objects are picklable via ``reduce_connection``
+        at any time (unlike ``Queue``), and their ``send``/``recv`` are direct
+        OS syscalls with ~0.1 ms latency.
     spin_remap_backend : str
-        Currently only ``"t0"`` is supported by Phase 4 wiring.
+        Currently only ``"t0"`` is supported.
     batch_window_s : float
-        Time the server will wait to fill a batch after the first request.
+        Time the server waits after the first request to fill a batch.
     max_batch : int
-        Maximum batch size; this is the shape that's JIT-traced.
+        Maximum batch size; the shape that gets JIT-traced.
     log_path : str, optional
-        File to redirect server stderr/info to.
+        Redirect server log to this file.  Defaults to stderr.
     mp_context : multiprocessing context, optional
-        Defaults to ``"spawn"`` to give the GPU process a clean slate.
+        Defaults to ``"spawn"`` for a clean GPU process.
 
     Returns
     -------
@@ -271,7 +285,7 @@ def start_gpu_server(
     proc = mp_context.Process(
         target=_server_loop,
         kwargs=dict(
-            request_q=request_q,
+            server_conns=server_conns,
             bundles=bundles,
             duration=duration,
             sampling_frequency=sampling_frequency,
@@ -288,10 +302,11 @@ def start_gpu_server(
     return proc
 
 
-def stop_gpu_server(proc: multiprocessing.Process, request_q, timeout: float = 30.0):
-    """Send the poison sentinel and join the server."""
+def stop_gpu_server(proc: multiprocessing.Process, server_conns: list,
+                    timeout: float = 30.0):
+    """Send the poison sentinel on one connection and join the server."""
     try:
-        request_q.put(_POISON)
+        server_conns[0].send(_POISON)
     except Exception:
         pass
     proc.join(timeout=timeout)

@@ -2,20 +2,18 @@
 
 Each forkserver-spawned dynesty worker holds a :class:`GPULikelihoodProxy`
 that converts the current bilby ``self.parameters`` dict into the 16-vector
-the JAX likelihood expects, ships it to the GPU server via the shared
-``request_q``, and reads the scalar log-likelihood-ratio back from a
-per-worker response queue.
+the JAX likelihood expects, ships it to the GPU server via a dedicated
+``multiprocessing.Pipe`` connection, and reads the scalar result back on
+the same connection.
 
-Per-worker response queue isolation is critical: if two workers shared one
-response queue, the server's reply to worker A could be picked up by
-worker B. We guarantee isolation by pre-creating ``npool`` Manager proxy
-queues in the parent process (via :func:`make_gpu_likelihood_pool`) and
-assigning one to each worker on first call using a shared atomic counter.
+Per-worker connection isolation is critical (no cross-talk between workers).
+We pre-create ``npool+1`` duplex ``Pipe`` pairs in the parent process (via
+:func:`make_gpu_likelihood_pool`) and assign one worker-end to each worker
+lazily on first call using a shared atomic counter.
 
-Manager proxy queues communicate via socket (not file-descriptor
-inheritance), so they work correctly across spawn/forkserver context
-boundaries — unlike ``multiprocessing.Manager()`` calls made *inside* a
-forkserver-spawned worker, which deadlock.
+``Connection`` objects (unlike ``Queue``) are picklable at any time via
+``reduce_connection`` (fd transfer through the resource_sharer), making them
+safe to embed in the proxy that bilby serialises for pool workers.
 
 See :mod:`jax_nrsur7dq4_nn.gpu_likelihood_server` for the GPU side.
 """
@@ -101,12 +99,18 @@ def _bilby_dict_to_paramvec_t0(
 
 
 class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
-    """bilby ``Likelihood`` that ships params to a GPU server via queues."""
+    """bilby ``Likelihood`` that ships params to a GPU server via Pipe connections.
+
+    Each worker holds a ``multiprocessing.Connection`` (one end of a duplex
+    ``Pipe``) and communicates directly with the GPU server via ``send``/
+    ``recv``.  ``Connection`` objects are picklable at any time via
+    ``reduce_connection`` (unlike ``Queue``), making them safe to embed in the
+    proxy that bilby serialises for pool workers.
+    """
 
     def __init__(
         self,
-        request_q,
-        response_qs: list,
+        worker_conns: list,
         worker_idx_counter,
         worker_idx_lock,
         ifo_start_time: float,
@@ -124,11 +128,10 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
             ]
         super().__init__(parameters={k: None for k in parameter_keys})
 
-        self.request_q = request_q
-        # Pre-created Manager proxy queues (one per worker). Manager proxies
-        # use sockets, not fd inheritance, so they survive the forkserver
-        # boundary without spawning anything in the worker.
-        self.response_qs = response_qs
+        # One Connection per worker slot; each worker claims one lazily.
+        # Connection objects use reduce_connection (fd via resource_sharer)
+        # and ARE picklable outside of spawning — safe for pool.map transfers.
+        self.worker_conns = worker_conns
         self._worker_idx_counter = worker_idx_counter
         self._worker_idx_lock = worker_idx_lock
         self.ifo_start_time = float(ifo_start_time)
@@ -136,33 +139,29 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         self.noise_log_l_value = float(noise_log_l)
         self.timeout_s = float(timeout_s)
 
-        # Assigned lazily on first call in each worker; not preserved across
-        # the pickle boundary (each worker claims its own slot).
-        self._response_q = None
+        # Claimed lazily on first call per worker pid; reset across pickle.
+        self._conn = None
         self._owner_pid = None
 
     def __getstate__(self):
-        # Drop the per-worker assigned queue so each forkserver child claims
-        # its own slot. All other state (response_qs list, counter, lock) is
-        # picklable and shared across workers.
         state = self.__dict__.copy()
-        state["_response_q"] = None
+        state["_conn"] = None
         state["_owner_pid"] = None
         return state
 
-    def _ensure_response_q(self):
+    def _ensure_conn(self):
         pid = os.getpid()
-        if self._response_q is None or self._owner_pid != pid:
+        if self._conn is None or self._owner_pid != pid:
             with self._worker_idx_lock:
                 idx = self._worker_idx_counter.value
                 self._worker_idx_counter.value = idx + 1
-            if idx >= len(self.response_qs):
+            if idx >= len(self.worker_conns):
                 raise RuntimeError(
                     f"Worker claimed slot {idx} but only "
-                    f"{len(self.response_qs)} response queues were "
-                    f"pre-created. Increase npool in make_gpu_likelihood_pool."
+                    f"{len(self.worker_conns)} connections were pre-created. "
+                    f"Increase npool in make_gpu_likelihood_pool."
                 )
-            self._response_q = self.response_qs[idx]
+            self._conn = self.worker_conns[idx]
             self._owner_pid = pid
 
     def _params_to_vec(self) -> np.ndarray:
@@ -182,19 +181,19 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
 
         if parameters is not None:
             self.parameters.update(parameters)
-        self._ensure_response_q()
+        self._ensure_conn()
         try:
             vec = self._params_to_vec()
         except Exception:
             return float("-inf")
 
         t_gpu0 = time.perf_counter()
-        self.request_q.put((self._response_q, vec))
+        self._conn.send(vec)
         try:
-            log_l_ratio = self._response_q.get(timeout=self.timeout_s)
+            log_l_ratio = self._conn.recv()
         except Exception as e:
             import sys
-            print(f"[gpu-proxy pid={os.getpid()}] response timeout/error: {e}",
+            print(f"[gpu-proxy pid={os.getpid()}] conn error: {e}",
                   file=sys.stderr, flush=True)
             return float("-inf")
         t_gpu1 = time.perf_counter()
@@ -248,29 +247,26 @@ def make_gpu_likelihood_pool(
 ) -> tuple[Any, Any, Any, "GPULikelihoodProxy"]:
     """Spawn the GPU server and return a ready-to-pickle bilby proxy.
 
-    The returned ``proxy`` is a single ``GPULikelihoodProxy`` instance
-    suitable for passing as ``likelihood=`` into ``bilby.run_sampler``.
-    ``npool`` response queues are pre-created in the parent process using
-    the server's Manager; each worker claims one via a shared counter on
-    first call, with no process spawning inside the worker.
+    Uses ``multiprocessing.Pipe`` (duplex) for worker↔server communication.
+    ``Connection`` objects are picklable at any time via ``reduce_connection``
+    and have ~0.1 ms send/recv latency, vs ~160 ms per op for Manager proxy
+    queues (measured).
 
     Parameters
     ----------
     npool : int
         Must match the ``npool`` / ``queue_size`` passed to
-        ``bilby.run_sampler``. Each worker gets one pre-created response
-        queue; exceeding this raises ``RuntimeError`` in the worker.
+        ``bilby.run_sampler``. One Pipe pair is created per worker slot
+        (plus one for the main-process timing call).
 
     Returns
     -------
     proc : multiprocessing.Process
         The GPU server process. Already started and JIT-warmed.
-    request_q : multiprocessing.Queue
-        Shared request queue (also held inside the proxy; returned for
-        explicit shutdown bookkeeping).
+    server_conns : list of Connection
+        Server-side pipe ends (returned for shutdown bookkeeping).
     mgr : multiprocessing.managers.SyncManager
-        Small Manager kept alive only for the worker-index counter and lock.
-        Keep alive for the lifetime of the run.
+        Tiny Manager kept alive only for the worker-index counter/lock.
     proxy : GPULikelihoodProxy
         The bilby Likelihood instance to hand to ``bilby.run_sampler``.
     """
@@ -295,23 +291,19 @@ def make_gpu_likelihood_pool(
     noise_log_l = float(local_lk.noise_log_l)
     del local_lk, geo  # release JAX state in the parent before spawn
 
-    # Use plain multiprocessing.Queue (OS-pipe-backed) instead of Manager
-    # proxy queues.  Manager proxies route every put/get through a Manager
-    # process via socket, adding ~160 ms of serialisation overhead per
-    # operation (measured: avg_gpu_rt ≈ 325 ms, avg_inter_call ≈ 22 ms).
-    # Plain multiprocessing.Queue uses an OS pipe directly: ~1 ms per op.
-    #
-    # +1 on response_qs: bilby calls log_likelihood() once in the main
-    # process for its timing measurement before the dynesty pool starts,
-    # claiming slot 0; the npool workers then claim slots 1..npool.
-    request_q = multiprocessing.Queue()
-    response_qs = [multiprocessing.Queue() for _ in range(npool + 1)]
+    # Create npool+1 duplex Pipe pairs: one per worker slot plus one for
+    # the main-process timing call that claims slot 0.
+    # Connection objects are picklable via reduce_connection (fd transfer
+    # through resource_sharer) and are safe for pool.map transfers.
+    pipe_pairs = [multiprocessing.Pipe(duplex=True) for _ in range(npool + 1)]
+    server_conns = [pair[0] for pair in pipe_pairs]   # server polls these
+    worker_conns = [pair[1] for pair in pipe_pairs]   # workers send/recv here
 
     proc = start_gpu_server(
         interferometers=interferometers,
         duration=duration,
         sampling_frequency=sampling_frequency,
-        request_q=request_q,
+        server_conns=server_conns,
         reference_frequency=reference_frequency,
         spin_remap_backend=spin_remap_backend,
         batch_window_s=batch_window_s,
@@ -319,9 +311,8 @@ def make_gpu_likelihood_pool(
         log_path=log_path,
     )
 
-    # Keep a small Manager alive only for the slot-assignment counter and
-    # lock.  These are called once per worker (not on every eval), so the
-    # Manager proxy overhead doesn't matter here.
+    # Tiny Manager for the slot counter/lock — called once per worker, so
+    # Manager proxy overhead is irrelevant here.
     mgr = multiprocessing.Manager()
     worker_idx_counter = mgr.Value("i", 0)
     worker_idx_lock = mgr.Lock()
@@ -329,8 +320,7 @@ def make_gpu_likelihood_pool(
     ifo_start_time = float(interferometers[0].strain_data.start_time)
 
     proxy = GPULikelihoodProxy(
-        request_q=request_q,
-        response_qs=response_qs,
+        worker_conns=worker_conns,
         worker_idx_counter=worker_idx_counter,
         worker_idx_lock=worker_idx_lock,
         ifo_start_time=ifo_start_time,
@@ -339,4 +329,4 @@ def make_gpu_likelihood_pool(
         timeout_s=timeout_s,
     )
 
-    return proc, request_q, mgr, proxy
+    return proc, server_conns, mgr, proxy

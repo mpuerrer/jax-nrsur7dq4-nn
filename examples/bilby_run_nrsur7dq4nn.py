@@ -704,7 +704,7 @@ def main():
 
     # ── Likelihood ────────────────────────────────────────────────────────
     gpu_server_proc = None
-    gpu_server_request_q = None
+    gpu_server_conns = None
     if likelihood_backend == "gpu-batcher":
         if waveform != "nn" or spin_convention != "t0":
             raise ValueError(
@@ -719,7 +719,7 @@ def main():
               f"(batch_window_ms={gpu_batch_window_ms}, "
               f"max_batch={gpu_max_batch}, log={gpu_log_path})",
               file=sys.stderr)
-        gpu_server_proc, gpu_server_request_q, _gpu_mgr, likelihood = (
+        gpu_server_proc, gpu_server_conns, _gpu_mgr, likelihood = (
             make_gpu_likelihood_pool(
                 interferometers=ifos,
                 duration=duration,
@@ -777,7 +777,7 @@ def main():
         if gpu_server_proc is not None:
             from jax_nrsur7dq4_nn.gpu_likelihood_server import stop_gpu_server
             print("[gpu-batcher] shutting down GPU server", file=sys.stderr)
-            stop_gpu_server(gpu_server_proc, gpu_server_request_q, timeout=30.0)
+            stop_gpu_server(gpu_server_proc, gpu_server_conns, timeout=30.0)
 
     # Strip the non-serializable JAX model from metadata so bilby can save
     # as JSON (portable across astropy / dill versions). The gpu-batcher
