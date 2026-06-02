@@ -261,7 +261,11 @@ def make_gpu_likelihood_pool(
     # Manager proxies communicate via socket, not fd inheritance, so they
     # work correctly across spawn/forkserver context boundaries without
     # requiring any process spawning inside the worker.
-    response_qs = [mgr.Queue() for _ in range(npool)]
+    #
+    # +1: bilby calls log_likelihood() once in the main process for its
+    # timing measurement before the dynesty pool starts; that call claims
+    # slot 0 from the counter, so the npool workers claim slots 1..npool.
+    response_qs = [mgr.Queue() for _ in range(npool + 1)]
     worker_idx_counter = multiprocessing.Value("i", 0)
     worker_idx_lock = multiprocessing.Lock()
 
