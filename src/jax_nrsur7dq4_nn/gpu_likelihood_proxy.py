@@ -118,6 +118,7 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         noise_log_l: float,
         parameter_keys: list[str] | None = None,
         timeout_s: float = 600.0,
+        timing: bool = False,
     ):
         if parameter_keys is None:
             parameter_keys = [
@@ -138,6 +139,7 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         self.reference_frequency = float(reference_frequency)
         self.noise_log_l_value = float(noise_log_l)
         self.timeout_s = float(timeout_s)
+        self.timing = bool(timing)
 
         # Claimed lazily on first call per worker pid; reset across pickle.
         self._conn = None
@@ -176,8 +178,9 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         # so Python enters the function body instead of raising TypeError at
         # the call site (which would silently discard the evaluation in pool
         # workers).  Fall back to self.parameters if not provided (old API).
-        import time
-        t_entry = time.perf_counter()
+        if self.timing:
+            import time
+            t_entry = time.perf_counter()
 
         if parameters is not None:
             self.parameters.update(parameters)
@@ -187,7 +190,8 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         except Exception:
             return float("-inf")
 
-        t_gpu0 = time.perf_counter()
+        if self.timing:
+            t_gpu0 = time.perf_counter()
         self._conn.send(vec)
         try:
             log_l_ratio = self._conn.recv()
@@ -196,27 +200,27 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
             print(f"[gpu-proxy pid={os.getpid()}] conn error: {e}",
                   file=sys.stderr, flush=True)
             return float("-inf")
-        t_gpu1 = time.perf_counter()
 
-        # Accumulate per-worker timing stats; report every 200 calls.
-        n = getattr(self, "_timing_n", 0) + 1
-        gpu_ms = getattr(self, "_timing_gpu_ms", 0.0) + (t_gpu1 - t_gpu0) * 1e3
-        gap_ms = getattr(self, "_timing_gap_ms", 0.0)
-        t_prev = getattr(self, "_timing_t_prev", None)
-        if t_prev is not None:
-            gap_ms += (t_entry - t_prev) * 1e3
-        self._timing_n = n
-        self._timing_gpu_ms = gpu_ms
-        self._timing_gap_ms = gap_ms
-        self._timing_t_prev = t_gpu1
-        if n % 200 == 0:
-            import sys
-            print(
-                f"[gpu-proxy pid={os.getpid()}] "
-                f"n={n} avg_gpu_rt={gpu_ms/n:.1f}ms "
-                f"avg_inter_call={gap_ms/max(n-1,1):.1f}ms",
-                file=sys.stderr, flush=True,
-            )
+        if self.timing:
+            t_gpu1 = time.perf_counter()
+            n = getattr(self, "_timing_n", 0) + 1
+            gpu_ms = getattr(self, "_timing_gpu_ms", 0.0) + (t_gpu1 - t_gpu0) * 1e3
+            gap_ms = getattr(self, "_timing_gap_ms", 0.0)
+            t_prev = getattr(self, "_timing_t_prev", None)
+            if t_prev is not None:
+                gap_ms += (t_entry - t_prev) * 1e3
+            self._timing_n = n
+            self._timing_gpu_ms = gpu_ms
+            self._timing_gap_ms = gap_ms
+            self._timing_t_prev = t_gpu1
+            if n % 200 == 0:
+                import sys
+                print(
+                    f"[gpu-proxy pid={os.getpid()}] "
+                    f"n={n} avg_gpu_rt={gpu_ms/n:.1f}ms "
+                    f"avg_inter_call={gap_ms/max(n-1,1):.1f}ms",
+                    file=sys.stderr, flush=True,
+                )
 
         return float(log_l_ratio)
 
@@ -244,6 +248,7 @@ def make_gpu_likelihood_pool(
     npool: int = 32,
     log_path: str | None = None,
     timeout_s: float = 600.0,
+    timing: bool = False,
 ) -> tuple[Any, Any, Any, "GPULikelihoodProxy"]:
     """Spawn the GPU server and return a ready-to-pickle bilby proxy.
 
@@ -327,6 +332,7 @@ def make_gpu_likelihood_pool(
         reference_frequency=reference_frequency,
         noise_log_l=noise_log_l,
         timeout_s=timeout_s,
+        timing=timing,
     )
 
     return proc, server_conns, mgr, proxy

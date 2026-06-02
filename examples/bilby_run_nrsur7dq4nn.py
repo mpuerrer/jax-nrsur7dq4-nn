@@ -81,6 +81,7 @@ L1steps: 100
 likelihood_backend: bilby-cpu     # bilby-cpu | gpu-batcher
 gpu_batch_window_ms: 2.0          # gpu-batcher: time window to fill a batch (ms)
 gpu_max_batch: 64                 # gpu-batcher: max batch per JIT call
+gpu_timing: false                 # gpu-batcher: log avg_gpu_rt/avg_inter_call per worker
 
 # ── Waveform ──────────────────────────────────────────────────────────────────
 nn_h5path: null              # path to NN surrogate h5 file; null → default path in package
@@ -165,6 +166,7 @@ L1steps: 100
 likelihood_backend: bilby-cpu     # bilby-cpu | gpu-batcher
 gpu_batch_window_ms: 2.0          # gpu-batcher: time window to fill a batch (ms)
 gpu_max_batch: 64                 # gpu-batcher: max batch per JIT call
+gpu_timing: false                 # gpu-batcher: log avg_gpu_rt/avg_inter_call per worker
 
 # ── Waveform ──────────────────────────────────────────────────────────────────
 nn_h5path: null              # path to NN surrogate h5 file; null → default path in package
@@ -373,6 +375,7 @@ def main():
     likelihood_backend        = resolve(args.likelihood_backend,        "likelihood_backend",        "bilby-cpu")
     gpu_batch_window_ms       = resolve(args.gpu_batch_window_ms,       "gpu_batch_window_ms",       2.0)
     gpu_max_batch             = resolve(args.gpu_max_batch,             "gpu_max_batch",             64)
+    gpu_timing                = bool(resolve(None,                     "gpu_timing",                False))
 
     # --resume / --no-resume on the CLI maps to the YAML's no_resume key.
     # CLI args.resume is True/False/None; YAML no_resume is kept for
@@ -730,6 +733,7 @@ def main():
                 max_batch=gpu_max_batch,
                 npool=npool,
                 log_path=gpu_log_path,
+                timing=gpu_timing,
             )
         )
     else:
