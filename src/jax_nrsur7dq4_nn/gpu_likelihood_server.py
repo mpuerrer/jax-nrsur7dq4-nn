@@ -216,13 +216,14 @@ def start_gpu_server(
     interferometers,
     duration: float,
     sampling_frequency: float,
+    request_q,
     reference_frequency: float = 20.0,
     spin_remap_backend: str = "t0",
     batch_window_s: float = 0.002,
     max_batch: int = 64,
     log_path: str | None = None,
     mp_context: multiprocessing.context.BaseContext | None = None,
-) -> tuple[multiprocessing.Process, Any, Any]:
+) -> multiprocessing.Process:
     """Spawn the GPU server process.
 
     The bilby pool's forkserver fan-out happens AFTER this returns: each
@@ -235,29 +236,26 @@ def start_gpu_server(
         Must already have strain data and PSD set.
     duration, sampling_frequency, reference_frequency : float
         Match the bilby ``WaveformGenerator``.
+    request_q : multiprocessing.Queue
+        Pre-created queue that workers will put ``(response_q, params_vec)``
+        tuples on.  Must be a plain ``multiprocessing.Queue`` (not a Manager
+        proxy) so that the OS-pipe-backed IPC path is used; Manager proxy
+        queues add ~160 ms of serialisation overhead per operation.
     spin_remap_backend : str
         Currently only ``"t0"`` is supported by Phase 4 wiring.
     batch_window_s : float
-        Time the server will wait to fill a batch after the first request
-        arrives. Tune in Phase 5 against ``npool``.
+        Time the server will wait to fill a batch after the first request.
     max_batch : int
         Maximum batch size; this is the shape that's JIT-traced.
     log_path : str, optional
-        File to redirect server stderr/info to. If None, server logs go
-        to the launching process's stderr.
+        File to redirect server stderr/info to.
     mp_context : multiprocessing context, optional
-        Defaults to a freshly-created ``"spawn"`` context to avoid forking
-        a parent that already imported JAX/threads.
+        Defaults to ``"spawn"`` to give the GPU process a clean slate.
 
     Returns
     -------
     proc : multiprocessing.Process
         The server process. Already started.
-    request_q : multiprocessing.Queue
-        Workers put ``(response_q, params_vec)`` tuples here.
-    mgr : multiprocessing.Manager
-        The shared ``Manager`` for creating per-worker response queues.
-        Pass to :func:`make_proxy_factory`.
     """
     if spin_remap_backend != "t0":
         raise ValueError(
@@ -266,15 +264,9 @@ def start_gpu_server(
         )
 
     if mp_context is None:
-        # ``spawn`` so the GPU process is fresh — no inherited JAX state, no
-        # bilby imports, no threads from the parent. The parent process can
-        # remain on ``forkserver`` for the dynesty pool.
         mp_context = multiprocessing.get_context("spawn")
 
     bundles = _ifos_to_bundles(interferometers)
-
-    mgr = mp_context.Manager()
-    request_q = mgr.Queue()
 
     proc = mp_context.Process(
         target=_server_loop,
@@ -293,7 +285,7 @@ def start_gpu_server(
         name="jax-nrsur7dq4-nn-gpu-server",
     )
     proc.start()
-    return proc, request_q, mgr
+    return proc
 
 
 def stop_gpu_server(proc: multiprocessing.Process, request_q, timeout: float = 30.0):

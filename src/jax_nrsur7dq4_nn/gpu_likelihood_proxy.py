@@ -265,15 +265,16 @@ def make_gpu_likelihood_pool(
     -------
     proc : multiprocessing.Process
         The GPU server process. Already started and JIT-warmed.
-    request_q
+    request_q : multiprocessing.Queue
         Shared request queue (also held inside the proxy; returned for
         explicit shutdown bookkeeping).
-    mgr : multiprocessing.Manager
-        The shared manager. Keep alive for the lifetime of the run; killing
-        it cuts off all queue communication.
+    mgr : multiprocessing.managers.SyncManager
+        Small Manager kept alive only for the worker-index counter and lock.
+        Keep alive for the lifetime of the run.
     proxy : GPULikelihoodProxy
         The bilby Likelihood instance to hand to ``bilby.run_sampler``.
     """
+    import multiprocessing
     import jax
     jax.config.update("jax_enable_x64", True)
 
@@ -294,10 +295,23 @@ def make_gpu_likelihood_pool(
     noise_log_l = float(local_lk.noise_log_l)
     del local_lk, geo  # release JAX state in the parent before spawn
 
-    proc, request_q, mgr = start_gpu_server(
+    # Use plain multiprocessing.Queue (OS-pipe-backed) instead of Manager
+    # proxy queues.  Manager proxies route every put/get through a Manager
+    # process via socket, adding ~160 ms of serialisation overhead per
+    # operation (measured: avg_gpu_rt ≈ 325 ms, avg_inter_call ≈ 22 ms).
+    # Plain multiprocessing.Queue uses an OS pipe directly: ~1 ms per op.
+    #
+    # +1 on response_qs: bilby calls log_likelihood() once in the main
+    # process for its timing measurement before the dynesty pool starts,
+    # claiming slot 0; the npool workers then claim slots 1..npool.
+    request_q = multiprocessing.Queue()
+    response_qs = [multiprocessing.Queue() for _ in range(npool + 1)]
+
+    proc = start_gpu_server(
         interferometers=interferometers,
         duration=duration,
         sampling_frequency=sampling_frequency,
+        request_q=request_q,
         reference_frequency=reference_frequency,
         spin_remap_backend=spin_remap_backend,
         batch_window_s=batch_window_s,
@@ -305,19 +319,10 @@ def make_gpu_likelihood_pool(
         log_path=log_path,
     )
 
-    # Pre-create one response queue per worker using the server's Manager.
-    # Manager proxies communicate via socket, not fd inheritance, so they
-    # work correctly across spawn/forkserver context boundaries without
-    # requiring any process spawning inside the worker.
-    #
-    # +1: bilby calls log_likelihood() once in the main process for its
-    # timing measurement before the dynesty pool starts; that call claims
-    # slot 0 from the counter, so the npool workers claim slots 1..npool.
-    response_qs = [mgr.Queue() for _ in range(npool + 1)]
-    # Use mgr.Value / mgr.Lock (socket-based proxies) rather than
-    # multiprocessing.Value / Lock (fd-backed semaphores). The fd-backed
-    # variants require resource_sharer round-trips that deadlock when called
-    # from inside forkserver-spawned workers.
+    # Keep a small Manager alive only for the slot-assignment counter and
+    # lock.  These are called once per worker (not on every eval), so the
+    # Manager proxy overhead doesn't matter here.
+    mgr = multiprocessing.Manager()
     worker_idx_counter = mgr.Value("i", 0)
     worker_idx_lock = mgr.Lock()
 
