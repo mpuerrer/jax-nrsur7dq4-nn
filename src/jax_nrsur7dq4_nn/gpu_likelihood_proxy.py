@@ -177,6 +177,9 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         # so Python enters the function body instead of raising TypeError at
         # the call site (which would silently discard the evaluation in pool
         # workers).  Fall back to self.parameters if not provided (old API).
+        import time
+        t_entry = time.perf_counter()
+
         if parameters is not None:
             self.parameters.update(parameters)
         self._ensure_response_q()
@@ -185,6 +188,7 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         except Exception:
             return float("-inf")
 
+        t_gpu0 = time.perf_counter()
         self.request_q.put((self._response_q, vec))
         try:
             log_l_ratio = self._response_q.get(timeout=self.timeout_s)
@@ -193,6 +197,28 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
             print(f"[gpu-proxy pid={os.getpid()}] response timeout/error: {e}",
                   file=sys.stderr, flush=True)
             return float("-inf")
+        t_gpu1 = time.perf_counter()
+
+        # Accumulate per-worker timing stats; report every 200 calls.
+        n = getattr(self, "_timing_n", 0) + 1
+        gpu_ms = getattr(self, "_timing_gpu_ms", 0.0) + (t_gpu1 - t_gpu0) * 1e3
+        gap_ms = getattr(self, "_timing_gap_ms", 0.0)
+        t_prev = getattr(self, "_timing_t_prev", None)
+        if t_prev is not None:
+            gap_ms += (t_entry - t_prev) * 1e3
+        self._timing_n = n
+        self._timing_gpu_ms = gpu_ms
+        self._timing_gap_ms = gap_ms
+        self._timing_t_prev = t_gpu1
+        if n % 200 == 0:
+            import sys
+            print(
+                f"[gpu-proxy pid={os.getpid()}] "
+                f"n={n} avg_gpu_rt={gpu_ms/n:.1f}ms "
+                f"avg_inter_call={gap_ms/max(n-1,1):.1f}ms",
+                file=sys.stderr, flush=True,
+            )
+
         return float(log_l_ratio)
 
     def log_likelihood(self, parameters=None) -> float:
