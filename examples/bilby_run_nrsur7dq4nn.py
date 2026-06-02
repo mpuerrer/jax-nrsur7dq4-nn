@@ -728,6 +728,7 @@ def main():
                 spin_remap_backend="t0",
                 batch_window_s=gpu_batch_window_ms / 1000.0,
                 max_batch=gpu_max_batch,
+                npool=npool,
                 log_path=gpu_log_path,
             )
         )

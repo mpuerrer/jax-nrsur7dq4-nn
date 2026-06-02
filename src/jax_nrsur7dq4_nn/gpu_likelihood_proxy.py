@@ -8,8 +8,14 @@ per-worker response queue.
 
 Per-worker response queue isolation is critical: if two workers shared one
 response queue, the server's reply to worker A could be picked up by
-worker B. We avoid this by lazily creating a fresh ``mgr.Queue()`` keyed
-by ``os.getpid()`` the first time each worker's proxy is invoked.
+worker B. We guarantee isolation by pre-creating ``npool`` Manager proxy
+queues in the parent process (via :func:`make_gpu_likelihood_pool`) and
+assigning one to each worker on first call using a shared atomic counter.
+
+Manager proxy queues communicate via socket (not file-descriptor
+inheritance), so they work correctly across spawn/forkserver context
+boundaries — unlike ``multiprocessing.Manager()`` calls made *inside* a
+forkserver-spawned worker, which deadlock.
 
 See :mod:`jax_nrsur7dq4_nn.gpu_likelihood_server` for the GPU side.
 """
@@ -84,6 +90,9 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
     def __init__(
         self,
         request_q,
+        response_qs: list,
+        worker_idx_counter,
+        worker_idx_lock,
         ifo_start_time: float,
         reference_frequency: float,
         noise_log_l: float,
@@ -100,36 +109,44 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         super().__init__(parameters={k: None for k in parameter_keys})
 
         self.request_q = request_q
+        # Pre-created Manager proxy queues (one per worker). Manager proxies
+        # use sockets, not fd inheritance, so they survive the forkserver
+        # boundary without spawning anything in the worker.
+        self.response_qs = response_qs
+        self._worker_idx_counter = worker_idx_counter
+        self._worker_idx_lock = worker_idx_lock
         self.ifo_start_time = float(ifo_start_time)
         self.reference_frequency = float(reference_frequency)
         self.noise_log_l_value = float(noise_log_l)
         self.timeout_s = float(timeout_s)
 
-        # Per-worker manager + response queue, keyed by pid. Each worker
-        # spawns its own lightweight Manager process on first call; the
-        # resulting Queue proxy is sent to the server via ``request_q``,
-        # and the server's ``.put(log_l)`` call is routed back through the
-        # worker's local manager. We avoid sharing a parent-side Manager
-        # because Manager objects hold weakrefs and aren't picklable.
-        self._mgr = None
+        # Assigned lazily on first call in each worker; not preserved across
+        # the pickle boundary (each worker claims its own slot).
         self._response_q = None
         self._owner_pid = None
 
     def __getstate__(self):
-        # Drop process-bound state when pickling so the forkserver fan-out
-        # works — each worker creates its own manager + queue on first call.
+        # Drop the per-worker assigned queue so each forkserver child claims
+        # its own slot. All other state (response_qs list, counter, lock) is
+        # picklable and shared across workers.
         state = self.__dict__.copy()
-        state["_mgr"] = None
         state["_response_q"] = None
         state["_owner_pid"] = None
         return state
 
     def _ensure_response_q(self):
-        import multiprocessing
         pid = os.getpid()
         if self._response_q is None or self._owner_pid != pid:
-            self._mgr = multiprocessing.Manager()
-            self._response_q = self._mgr.Queue()
+            with self._worker_idx_lock:
+                idx = self._worker_idx_counter.value
+                self._worker_idx_counter.value += 1
+            if idx >= len(self.response_qs):
+                raise RuntimeError(
+                    f"Worker claimed slot {idx} but only "
+                    f"{len(self.response_qs)} response queues were "
+                    f"pre-created. Increase npool in make_gpu_likelihood_pool."
+                )
+            self._response_q = self.response_qs[idx]
             self._owner_pid = pid
 
     def _params_to_vec(self) -> np.ndarray:
@@ -175,15 +192,24 @@ def make_gpu_likelihood_pool(
     spin_remap_backend: str = "t0",
     batch_window_s: float = 0.002,
     max_batch: int = 64,
+    npool: int = 32,
     log_path: str | None = None,
     timeout_s: float = 600.0,
 ) -> tuple[Any, Any, Any, "GPULikelihoodProxy"]:
     """Spawn the GPU server and return a ready-to-pickle bilby proxy.
 
     The returned ``proxy`` is a single ``GPULikelihoodProxy`` instance
-    suitable for passing as ``likelihood=`` into ``bilby.run_sampler``;
-    bilby's forkserver pool pickles it once per worker, and each worker
-    creates its own response queue lazily on first ``log_likelihood`` call.
+    suitable for passing as ``likelihood=`` into ``bilby.run_sampler``.
+    ``npool`` response queues are pre-created in the parent process using
+    the server's Manager; each worker claims one via a shared counter on
+    first call, with no process spawning inside the worker.
+
+    Parameters
+    ----------
+    npool : int
+        Must match the ``npool`` / ``queue_size`` passed to
+        ``bilby.run_sampler``. Each worker gets one pre-created response
+        queue; exceeding this raises ``RuntimeError`` in the worker.
 
     Returns
     -------
@@ -198,6 +224,8 @@ def make_gpu_likelihood_pool(
     proxy : GPULikelihoodProxy
         The bilby Likelihood instance to hand to ``bilby.run_sampler``.
     """
+    import multiprocessing
+
     import jax
     jax.config.update("jax_enable_x64", True)
 
@@ -205,10 +233,7 @@ def make_gpu_likelihood_pool(
     from jax_nrsur7dq4_nn.model import NRSur7dq4NNModelGeometric
     from jax_nrsur7dq4_nn.gpu_likelihood_server import start_gpu_server
 
-    # Build the same likelihood once locally so we can grab noise_log_l for
-    # the proxy. This is the single piece of GPU-server state the worker
-    # needs without going through the queue (used by noise_log_likelihood
-    # and to add back into log_likelihood for bilby's accounting).
+    # Build the likelihood locally to get noise_log_l for the proxy.
     geo = NRSur7dq4NNModelGeometric()
     local_lk = JAXGravitationalWaveTransient.from_bilby(
         interferometers=interferometers,
@@ -232,10 +257,21 @@ def make_gpu_likelihood_pool(
         log_path=log_path,
     )
 
+    # Pre-create one response queue per worker using the server's Manager.
+    # Manager proxies communicate via socket, not fd inheritance, so they
+    # work correctly across spawn/forkserver context boundaries without
+    # requiring any process spawning inside the worker.
+    response_qs = [mgr.Queue() for _ in range(npool)]
+    worker_idx_counter = multiprocessing.Value("i", 0)
+    worker_idx_lock = multiprocessing.Lock()
+
     ifo_start_time = float(interferometers[0].strain_data.start_time)
 
     proxy = GPULikelihoodProxy(
         request_q=request_q,
+        response_qs=response_qs,
+        worker_idx_counter=worker_idx_counter,
+        worker_idx_lock=worker_idx_lock,
         ifo_start_time=ifo_start_time,
         reference_frequency=reference_frequency,
         noise_log_l=noise_log_l,

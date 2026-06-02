@@ -1,0 +1,43 @@
+#!/bin/bash
+#SBATCH --job-name=nn_pe_gpu
+#SBATCH --output=nn_pe_gpu_%j.out
+#SBATCH --error=nn_pe_gpu_%j.err
+#SBATCH --time=1-23:59:59
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=128G
+#SBATCH --gres=gpu:1
+#SBATCH --partition=arm-gpu
+
+# ── Usage ────────────────────────────────────────────────────────────────
+# sbatch run_bilby_nrsur7dq4nn_gh200.sh --config /path/to/config.yaml
+# Any additional arguments are forwarded directly to the Python script, e.g.:
+# sbatch run_bilby_nrsur7dq4nn_gh200.sh --config pinned_mctp_nn_t0_gpu.yaml --npool 32
+
+if [[ $# -eq 0 ]]; then
+    echo "Error: --config <file> is required."
+    echo "Usage: sbatch $0 --config /path/to/config.yaml [extra python args]"
+    exit 1
+fi
+
+# ── Environment ──────────────────────────────────────────────────────────
+REPO_ROOT="/work/pi_mpuerrer_uri_edu/projects/jax-nrsur7dq4-nn"
+VENV_ROOT="/work/pi_mpuerrer_uri_edu/projects/jax-nrsur7dq4-nn-gh200-venv"
+
+ml load python/3.12.0
+ml load cuda/12.2.1
+source "${VENV_ROOT}/bin/activate"
+
+# ── JAX / XLA settings ───────────────────────────────────────────────────
+export JAX_PLATFORMS=cuda
+export XLA_PYTHON_CLIENT_PREALLOCATE=false   # don't grab all HBM at startup
+
+# ── Run ──────────────────────────────────────────────────────────────────
+echo "Host      : $(hostname)"
+echo "Arch      : $(uname -m)"
+echo "GPU       : $(nvidia-smi --query-gpu=name --format=csv,noheader)"
+echo "Args      : $@"
+echo ""
+
+python "${REPO_ROOT}/examples/bilby_run_nrsur7dq4nn.py" "$@"
