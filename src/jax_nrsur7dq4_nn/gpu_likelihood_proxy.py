@@ -134,12 +134,21 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         state["_owner_pid"] = None
         return state
 
+    @staticmethod
+    def _dbg(msg: str) -> None:
+        import sys
+        print(f"[proxy pid={os.getpid()}] {msg}", file=sys.stderr, flush=True)
+
     def _ensure_response_q(self):
         pid = os.getpid()
         if self._response_q is None or self._owner_pid != pid:
+            self._dbg("_ensure_response_q: acquiring lock")
             with self._worker_idx_lock:
+                self._dbg("_ensure_response_q: lock acquired, reading counter")
                 idx = self._worker_idx_counter.value
-                self._worker_idx_counter.value += 1
+                self._dbg(f"_ensure_response_q: counter={idx}, incrementing")
+                self._worker_idx_counter.value = idx + 1
+            self._dbg(f"_ensure_response_q: released lock, claimed slot {idx}")
             if idx >= len(self.response_qs):
                 raise RuntimeError(
                     f"Worker claimed slot {idx} but only "
@@ -148,6 +157,7 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
                 )
             self._response_q = self.response_qs[idx]
             self._owner_pid = pid
+            self._dbg(f"_ensure_response_q: done, slot={idx}")
 
     def _params_to_vec(self) -> np.ndarray:
         return _bilby_dict_to_paramvec_t0(
@@ -157,20 +167,24 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         )
 
     def log_likelihood_ratio(self) -> float:
+        self._dbg("log_likelihood_ratio: enter")
         self._ensure_response_q()
+        self._dbg("log_likelihood_ratio: response_q ready")
         try:
             vec = self._params_to_vec()
-        except Exception:
-            # Bad sample (e.g. mass_2 > mass_1 in some sloppy proposal,
-            # or out-of-range spin magnitude); dynesty treats -inf as a
-            # rejected point.
+        except Exception as e:
+            self._dbg(f"log_likelihood_ratio: params_to_vec failed ({e}), returning -inf")
             return float("-inf")
 
+        self._dbg("log_likelihood_ratio: putting request on queue")
         self.request_q.put((self._response_q, vec))
+        self._dbg("log_likelihood_ratio: waiting for response")
         try:
             log_l_ratio = self._response_q.get(timeout=self.timeout_s)
-        except Exception:
+        except Exception as e:
+            self._dbg(f"log_likelihood_ratio: response timeout/error ({e}), returning -inf")
             return float("-inf")
+        self._dbg(f"log_likelihood_ratio: got response {log_l_ratio:.4f}")
         return float(log_l_ratio)
 
     def log_likelihood(self) -> float:
