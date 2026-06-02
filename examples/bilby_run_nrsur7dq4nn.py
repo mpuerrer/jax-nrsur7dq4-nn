@@ -89,6 +89,7 @@ waveform: nn               # nn | lal-td
 spin_convention: t0        # t0 | fref  (ignored for lal-td)
 post_remap: false          # remap t0 posterior to f_ref after sampling
 f_ref_remap_hz: null       # target f_ref for post_remap; null → reference_frequency
+remap_backend: nn          # post_remap backend: nn | gwsurrogate
 
 # Inject with a different template than recovery (injection mode only).
 # null → use the recovery template (default).
@@ -174,6 +175,7 @@ waveform: nn               # nn | lal-td
 spin_convention: t0        # t0 | fref  (ignored for lal-td)
 post_remap: false          # remap t0 posterior to f_ref after sampling
 f_ref_remap_hz: null       # target f_ref for post_remap; null → reference_frequency
+remap_backend: nn          # post_remap backend: nn | gwsurrogate
 
 # ── Data ──────────────────────────────────────────────────────────────────────
 event: "GW190521"          # passed to bilby.gw.utils.get_event_time
@@ -368,6 +370,7 @@ def main():
     spin_convention  = resolve(args.spin_convention, "spin_convention",  "t0")
     post_remap       = resolve(args.post_remap,      "post_remap",       False)
     f_ref_remap_hz   = resolve(args.f_ref_remap_hz,  "f_ref_remap_hz",   None)
+    remap_backend    = str(resolve(None,              "remap_backend",    "nn"))
     quick            = resolve(args.quick,           "quick",            False)
     pin_mode         = resolve(args.pin_mode,        "pin_mode",         "none")
     injection_waveform        = resolve(args.injection_waveform,        "injection_waveform",        None)
@@ -843,6 +846,7 @@ def main():
                 sys.executable, remap_script, result_path,
                 "--f-ref-hz", str(f_ref_target),
                 "--sampling-fref-hz", str(reference_frequency),
+                "--remap-backend", remap_backend,
             ],
             check=True,
         )

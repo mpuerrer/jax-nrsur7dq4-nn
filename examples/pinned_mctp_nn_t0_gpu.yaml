@@ -21,6 +21,7 @@ waveform: nn
 spin_convention: t0
 post_remap: true
 f_ref_remap_hz: 20.0
+remap_backend: gwsurrogate
 
 injection_waveform: lal-td
 
