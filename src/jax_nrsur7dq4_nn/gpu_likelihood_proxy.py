@@ -171,7 +171,13 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
             reference_frequency=self.reference_frequency,
         )
 
-    def log_likelihood_ratio(self) -> float:
+    def log_likelihood_ratio(self, parameters=None) -> float:
+        # bilby 3.x passes parameters as a keyword argument; accept it here
+        # so Python enters the function body instead of raising TypeError at
+        # the call site (which would silently discard the evaluation in pool
+        # workers).  Fall back to self.parameters if not provided (old API).
+        if parameters is not None:
+            self.parameters.update(parameters)
         self._dbg("log_likelihood_ratio: enter")
         self._ensure_response_q()
         self._dbg("log_likelihood_ratio: response_q ready")
@@ -192,11 +198,13 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         self._dbg(f"log_likelihood_ratio: got response {log_l_ratio:.4f}")
         return float(log_l_ratio)
 
-    def log_likelihood(self) -> float:
+    def log_likelihood(self, parameters=None) -> float:
         # bilby's GravitationalWaveTransient defines:
         #   log_likelihood = log_likelihood_ratio + noise_log_likelihood.
         # We honour that so dynesty's evidence accounting matches the CPU
         # backend exactly.
+        if parameters is not None:
+            self.parameters.update(parameters)
         return self.log_likelihood_ratio() + self.noise_log_l_value
 
     def noise_log_likelihood(self) -> float:
