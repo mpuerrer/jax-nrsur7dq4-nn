@@ -15,7 +15,6 @@ dependencies = [
     "h5py>=3.10",
     "lineax>=0.0.6",
     "jaxtyping>=0.2",
-    "pyyaml"
 ]
 
 [project.optional-dependencies]
@@ -27,6 +26,8 @@ dev = [
     "pytest-cov",
     "ruff",
     "gwsurrogate",    # for end-to-end comparison tests
+    "lalsuite",
+    "pyyaml",
 ]
 
 [tool.setuptools.packages.find]
