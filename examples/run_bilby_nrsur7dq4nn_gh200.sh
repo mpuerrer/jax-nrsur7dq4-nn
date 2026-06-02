@@ -25,13 +25,17 @@ fi
 REPO_ROOT="/work/pi_mpuerrer_uri_edu/projects/jax-nrsur7dq4-nn"
 VENV_ROOT="/work/pi_mpuerrer_uri_edu/projects/jax-nrsur7dq4-nn-gh200-venv"
 
-ml load python/3.12.0
-ml load cuda/12.2.1
+ml load python/3.12.3
+ml load cuda/12.4.1
 source "${VENV_ROOT}/bin/activate"
 
 # ── JAX / XLA settings ───────────────────────────────────────────────────
-export JAX_PLATFORMS=cuda
+export JAX_PLATFORMS=gpu
 export XLA_PYTHON_CLIENT_PREALLOCATE=false   # don't grab all HBM at startup
+export JAX_PLATFORMS=cuda
+export JAX_COMPILATION_CACHE_DIR=/work/pi_mpuerrer_uri_edu/projects/jax-nrsur7dq4-nn/.xla_cache
+
+export LAL_DATA_PATH=/work/pi_mpuerrer_uri_edu/projects
 
 # ── Run ──────────────────────────────────────────────────────────────────
 echo "Host      : $(hostname)"
