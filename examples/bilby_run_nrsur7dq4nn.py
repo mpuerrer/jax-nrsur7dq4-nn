@@ -743,6 +743,22 @@ def main():
             priors=priors,
         )
 
+    # For the gpu-batcher path the sampling likelihood is a GPULikelihoodProxy
+    # which doesn't implement waveform_generator, compute_snrs, or
+    # compute_per_detector_log_likelihood.  Build a standard CPU likelihood
+    # here so that bilby's post-processing (SNR computation, per-detector
+    # log-likelihoods, corner-plot metadata) works correctly.  This is only
+    # used after sampling completes; it never touches the GPU.
+    _postproc_likelihood = (
+        bilby.gw.GravitationalWaveTransient(
+            interferometers=ifos,
+            waveform_generator=waveform_generator,
+            priors=priors,
+        )
+        if likelihood_backend == "gpu-batcher"
+        else likelihood
+    )
+
     # ── Sampling ──────────────────────────────────────────────────────────
     common_kwargs = dict(
         likelihood=likelihood,
@@ -751,18 +767,16 @@ def main():
         resume=resume,
         outdir=outdir,
         label=label,
-        # For the GPU-batcher path the likelihood is a GPULikelihoodProxy which
-        # does not implement waveform_generator, compute_snrs, or
-        # compute_per_detector_log_likelihood.  Pass likelihood=None to the
-        # conversion function so bilby skips those post-processing steps.
-        # SNR / per-detector Bayes factors are left blank in the result file;
-        # evidence and posteriors are unaffected.
+        # Route post-processing through _postproc_likelihood (a standard CPU
+        # GravitationalWaveTransient for the gpu-batcher path, or the sampling
+        # likelihood itself for the cpu path).  This gives bilby full access to
+        # waveform_generator, compute_snrs, and compute_per_detector_log_
+        # likelihood so SNRs and per-detector Bayes factors are populated.
         conversion_function=(
-            (lambda s, likelihood=None, priors=None, npool=1:
-             bilby.gw.conversion.generate_all_bbh_parameters(
-                 s, likelihood=None, priors=priors, npool=npool))
-            if likelihood_backend == "gpu-batcher"
-            else bilby.gw.conversion.generate_all_bbh_parameters
+            lambda s, likelihood=None, priors=None, npool=1,
+                   _lk=_postproc_likelihood:
+            bilby.gw.conversion.generate_all_bbh_parameters(
+                s, likelihood=_lk, priors=priors, npool=npool)
         ),
     )
     if mode == "injection":
@@ -798,7 +812,7 @@ def main():
     # Strip the non-serializable JAX model from metadata so bilby can save
     # as JSON (portable across astropy / dill versions). The gpu-batcher
     # proxy has no waveform_generator, so the entry may be absent.
-    lk_meta = result.meta_data.get("likelihood", {})
+    lk_meta = (result.meta_data or {}).get("likelihood") or {}
     wf_args = lk_meta.get("waveform_arguments")
     if wf_args is not None:
         wf_args.pop("geometric_model", None)
