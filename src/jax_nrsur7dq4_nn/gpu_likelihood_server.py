@@ -152,10 +152,12 @@ def _server_loop(
             # Block until at least one worker connection has a request ready.
             ready = mp_wait(server_conns, timeout=None)
 
-            # Read all currently ready connections.
+            # Cap initial read at max_batch: reading more would create
+            # variable-shape arrays and trigger XLA recompiles for each
+            # unique batch size.
             batch_conns: list = []
             batch_vecs: list = []
-            for conn in ready:
+            for conn in list(ready)[:max_batch]:
                 try:
                     v = conn.recv()
                 except EOFError:
@@ -167,35 +169,38 @@ def _server_loop(
                 batch_conns.append(conn)
                 batch_vecs.append(v)
 
-            # Drain more connections within batch_window_s.
-            remaining_conns = [c for c in server_conns if c not in set(batch_conns)]
-            t_deadline = time.perf_counter() + batch_window_s
-            while len(batch_conns) < max_batch and remaining_conns:
-                t_left = t_deadline - time.perf_counter()
-                if t_left <= 0:
-                    break
-                more = mp_wait(remaining_conns, timeout=t_left)
-                if not more:
-                    break
-                for conn in more:
-                    try:
-                        v = conn.recv()
-                    except EOFError:
-                        continue
-                    if v is _POISON:
-                        _log("received poison; shutting down")
-                        return
-                    batch_conns.append(conn)
-                    batch_vecs.append(v)
-                remaining_conns = [c for c in remaining_conns if c not in set(more)]
+            # If not yet at max_batch, try to fill within batch_window_s.
+            if len(batch_conns) < max_batch:
+                already = set(batch_conns)
+                remaining_conns = [c for c in server_conns if c not in already]
+                t_deadline = time.perf_counter() + batch_window_s
+                while len(batch_conns) < max_batch and remaining_conns:
+                    t_left = t_deadline - time.perf_counter()
+                    if t_left <= 0:
+                        break
+                    more = mp_wait(remaining_conns, timeout=t_left)
+                    if not more:
+                        break
+                    for conn in list(more)[:max_batch - len(batch_conns)]:
+                        try:
+                            v = conn.recv()
+                        except EOFError:
+                            continue
+                        if v is _POISON:
+                            _log("received poison; shutting down")
+                            return
+                        batch_conns.append(conn)
+                        batch_vecs.append(v)
+                        already.add(conn)
+                    remaining_conns = [c for c in remaining_conns
+                                       if c not in already]
 
             bs = len(batch_conns)
             # Pad to max_batch to keep a single JIT trace shape.
-            if bs < max_batch:
-                pad = max_batch - bs
-                params_arr = np.stack(batch_vecs + [batch_vecs[-1]] * pad, axis=0)
-            else:
-                params_arr = np.stack(batch_vecs, axis=0)
+            pad = max_batch - bs
+            params_arr = np.stack(
+                batch_vecs + ([batch_vecs[-1]] * pad if pad else []), axis=0
+            )
 
             try:
                 log_l_total = np.array(batched_fn(jnp.asarray(params_arr)))

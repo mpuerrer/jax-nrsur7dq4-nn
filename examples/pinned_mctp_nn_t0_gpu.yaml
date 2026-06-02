@@ -14,8 +14,8 @@ maxmcmc: 5000
 dlogz: 0.1
 
 likelihood_backend: gpu-batcher
-gpu_batch_window_ms: 6.0
-gpu_max_batch: 8
+gpu_batch_window_ms: 2.0
+gpu_max_batch: 64
 
 waveform: nn
 spin_convention: t0
