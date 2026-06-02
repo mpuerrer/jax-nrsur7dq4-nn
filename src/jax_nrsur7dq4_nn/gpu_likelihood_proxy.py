@@ -184,7 +184,11 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         try:
             vec = self._params_to_vec()
         except Exception as e:
-            self._dbg(f"log_likelihood_ratio: params_to_vec failed ({e}), returning -inf")
+            # Log a sample of the parameters to diagnose what bilby is passing
+            sample = {k: self.parameters.get(k) for k in
+                      ["mass_1", "mass_2", "chirp_mass", "mass_ratio", "a_1"]}
+            self._dbg(f"log_likelihood_ratio: params_to_vec failed ({e}); "
+                      f"param sample={sample}")
             return float("-inf")
 
         self._dbg("log_likelihood_ratio: putting request on queue")
