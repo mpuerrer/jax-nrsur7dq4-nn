@@ -236,6 +236,18 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
     def noise_log_likelihood(self) -> float:
         return self.noise_log_l_value
 
+    def compute_per_detector_log_likelihood(self) -> None:
+        """Stub required by bilby's post-run conversion pipeline.
+
+        ``bilby.gw.conversion.compute_per_detector_log_likelihoods`` checks
+        ``callable(likelihood.compute_per_detector_log_likelihood)`` before
+        calling it, then reads ``likelihood.per_detector_log_likelihood``.
+        The GPU proxy doesn't decompose the matched filter per-IFO, so we
+        return an empty dict.  The per-detector Bayes factors are left blank
+        in the result file; everything else (evidence, posteriors) is fine.
+        """
+        self.per_detector_log_likelihood = {}
+
 
 def make_gpu_likelihood_pool(
     interferometers,
