@@ -145,31 +145,17 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         # Drop the per-worker assigned queue so each forkserver child claims
         # its own slot. All other state (response_qs list, counter, lock) is
         # picklable and shared across workers.
-        self._dbg("__getstate__: proxy being pickled")
         state = self.__dict__.copy()
         state["_response_q"] = None
         state["_owner_pid"] = None
         return state
 
-    def __setstate__(self, state):
-        self.__dict__.update(state)
-        self._dbg("__setstate__: proxy unpickled in this process")
-
-    @staticmethod
-    def _dbg(msg: str) -> None:
-        import sys
-        print(f"[proxy pid={os.getpid()}] {msg}", file=sys.stderr, flush=True)
-
     def _ensure_response_q(self):
         pid = os.getpid()
         if self._response_q is None or self._owner_pid != pid:
-            self._dbg("_ensure_response_q: acquiring lock")
             with self._worker_idx_lock:
-                self._dbg("_ensure_response_q: lock acquired, reading counter")
                 idx = self._worker_idx_counter.value
-                self._dbg(f"_ensure_response_q: counter={idx}, incrementing")
                 self._worker_idx_counter.value = idx + 1
-            self._dbg(f"_ensure_response_q: released lock, claimed slot {idx}")
             if idx >= len(self.response_qs):
                 raise RuntimeError(
                     f"Worker claimed slot {idx} but only "
@@ -178,7 +164,6 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
                 )
             self._response_q = self.response_qs[idx]
             self._owner_pid = pid
-            self._dbg(f"_ensure_response_q: done, slot={idx}")
 
     def _params_to_vec(self) -> np.ndarray:
         return _bilby_dict_to_paramvec_t0(
@@ -194,28 +179,20 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         # workers).  Fall back to self.parameters if not provided (old API).
         if parameters is not None:
             self.parameters.update(parameters)
-        self._dbg("log_likelihood_ratio: enter")
         self._ensure_response_q()
-        self._dbg("log_likelihood_ratio: response_q ready")
         try:
             vec = self._params_to_vec()
-        except Exception as e:
-            # Log a sample of the parameters to diagnose what bilby is passing
-            sample = {k: self.parameters.get(k) for k in
-                      ["mass_1", "mass_2", "chirp_mass", "mass_ratio", "a_1"]}
-            self._dbg(f"log_likelihood_ratio: params_to_vec failed ({e}); "
-                      f"param sample={sample}")
+        except Exception:
             return float("-inf")
 
-        self._dbg("log_likelihood_ratio: putting request on queue")
         self.request_q.put((self._response_q, vec))
-        self._dbg("log_likelihood_ratio: waiting for response")
         try:
             log_l_ratio = self._response_q.get(timeout=self.timeout_s)
         except Exception as e:
-            self._dbg(f"log_likelihood_ratio: response timeout/error ({e}), returning -inf")
+            import sys
+            print(f"[gpu-proxy pid={os.getpid()}] response timeout/error: {e}",
+                  file=sys.stderr, flush=True)
             return float("-inf")
-        self._dbg(f"log_likelihood_ratio: got response {log_l_ratio:.4f}")
         return float(log_l_ratio)
 
     def log_likelihood(self, parameters=None) -> float:
