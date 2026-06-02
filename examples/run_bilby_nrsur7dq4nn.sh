@@ -29,6 +29,11 @@ ml load uri/main
 ml load Python/3.10.4-GCCcore-11.3.0-bare
 source "${VENV_ROOT}/bin/activate"
 
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+
 # ── XLA / JAX settings ───────────────────────────────────────────────────
 export JAX_PLATFORM_NAME=cpu
 export JAX_PLATFORMS=cpu
@@ -41,5 +46,4 @@ echo "CPUs      : ${SLURM_CPUS_PER_TASK}"
 echo "XLA_FLAGS : ${XLA_FLAGS}"
 echo "Args      : $@"
 echo ""
-
 python "${REPO_ROOT}/examples/bilby_run_nrsur7dq4nn.py" "$@"
