@@ -5,7 +5,7 @@
 #SBATCH --time=1-23:59:59
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=32
+#SBATCH --cpus-per-task=72
 #SBATCH --mem=128G
 #SBATCH --gres=gpu:1
 #SBATCH --partition=arm-gpu

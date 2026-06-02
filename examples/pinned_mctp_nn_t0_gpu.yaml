@@ -7,15 +7,15 @@ outdir: outdir_pinned_mctp_nn_t0_gpu
 label: nrsur7dq4nn
 
 sampler: dynesty
-npool: 32                # tune: high enough to fill gpu_max_batch most ticks
+npool: 64                # tune: high enough to fill gpu_max_batch most ticks
 npoints: 1000
 naccept: 60
 maxmcmc: 5000
 dlogz: 0.1
 
 likelihood_backend: gpu-batcher
-gpu_batch_window_ms: 2.0
-gpu_max_batch: 64
+gpu_batch_window_ms: 6.0
+gpu_max_batch: 8
 
 waveform: nn
 spin_convention: t0
@@ -40,7 +40,7 @@ injection_parameters:
   a_2: 0.05
   tilt_2: 1.0
   phi_jl: 0.3
-  luminosity_distance: 400.0
+  luminosity_distance: 1600.0
   theta_jn: 0.4
   psi: 2.659
   phase: 1.3
