@@ -224,8 +224,6 @@ def make_gpu_likelihood_pool(
     proxy : GPULikelihoodProxy
         The bilby Likelihood instance to hand to ``bilby.run_sampler``.
     """
-    import multiprocessing
-
     import jax
     jax.config.update("jax_enable_x64", True)
 
@@ -266,8 +264,12 @@ def make_gpu_likelihood_pool(
     # timing measurement before the dynesty pool starts; that call claims
     # slot 0 from the counter, so the npool workers claim slots 1..npool.
     response_qs = [mgr.Queue() for _ in range(npool + 1)]
-    worker_idx_counter = multiprocessing.Value("i", 0)
-    worker_idx_lock = multiprocessing.Lock()
+    # Use mgr.Value / mgr.Lock (socket-based proxies) rather than
+    # multiprocessing.Value / Lock (fd-backed semaphores). The fd-backed
+    # variants require resource_sharer round-trips that deadlock when called
+    # from inside forkserver-spawned workers.
+    worker_idx_counter = mgr.Value("i", 0)
+    worker_idx_lock = mgr.Lock()
 
     ifo_start_time = float(interferometers[0].strain_data.start_time)
 
