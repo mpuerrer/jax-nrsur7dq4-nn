@@ -47,8 +47,24 @@ def _bilby_dict_to_paramvec_t0(
     from bilby.gw.conversion import bilby_to_lalsimulation_spins
     from bilby_cython.time import greenwich_mean_sidereal_time
 
-    m1 = float(params["mass_1"])
-    m2 = float(params["mass_2"])
+    # bilby samples in chirp_mass/mass_ratio space; mass_1/mass_2 are only
+    # present after bilby's parameter conversion runs (which it does for
+    # GravitationalWaveTransient but not for a generic Likelihood subclass).
+    # Handle both conventions so the proxy works regardless of whether bilby
+    # has applied the conversion.
+    if params.get("mass_1") is not None and params.get("mass_2") is not None:
+        m1 = float(params["mass_1"])
+        m2 = float(params["mass_2"])
+    elif params.get("chirp_mass") is not None and params.get("mass_ratio") is not None:
+        from bilby.gw.conversion import chirp_mass_and_mass_ratio_to_component_masses
+        m1, m2 = chirp_mass_and_mass_ratio_to_component_masses(
+            float(params["chirp_mass"]), float(params["mass_ratio"])
+        )
+    else:
+        raise ValueError(
+            "Parameters must contain either (mass_1, mass_2) or "
+            f"(chirp_mass, mass_ratio); got keys {list(params.keys())}"
+        )
     q = m1 / m2
     M_total = m1 + m2
 
