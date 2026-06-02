@@ -129,10 +129,15 @@ class GPULikelihoodProxy(bilby.core.likelihood.Likelihood):
         # Drop the per-worker assigned queue so each forkserver child claims
         # its own slot. All other state (response_qs list, counter, lock) is
         # picklable and shared across workers.
+        self._dbg("__getstate__: proxy being pickled")
         state = self.__dict__.copy()
         state["_response_q"] = None
         state["_owner_pid"] = None
         return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._dbg("__setstate__: proxy unpickled in this process")
 
     @staticmethod
     def _dbg(msg: str) -> None:
