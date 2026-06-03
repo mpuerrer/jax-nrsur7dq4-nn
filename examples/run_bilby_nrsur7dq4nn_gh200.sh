@@ -2,7 +2,8 @@
 #SBATCH --job-name=nn_pe_gpu
 #SBATCH --output=nn_pe_gpu_%j.out
 #SBATCH --error=nn_pe_gpu_%j.err
-#SBATCH --time=1-23:59:59
+#SBATCH --time=4:00:00
+#SBATCH --qos=short
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=72
@@ -27,6 +28,12 @@ VENV_ROOT="/work/pi_mpuerrer_uri_edu/projects/jax-nrsur7dq4-nn-gh200-venv"
 
 ml load python/3.12.3
 ml load cuda/12.4.1
+ml load gsl/2.8
+# gsl module doesn't always populate LD_LIBRARY_PATH; gwsurrogate needs
+# libgslcblas.so at runtime so add it explicitly.
+export LD_LIBRARY_PATH="$(gsl-config --prefix)/lib:${LD_LIBRARY_PATH}"
+export LAL_DATA_PATH=/work/pi_mpuerrer_uri_edu/projects/
+
 source "${VENV_ROOT}/bin/activate"
 
 # ── JAX / XLA settings ───────────────────────────────────────────────────

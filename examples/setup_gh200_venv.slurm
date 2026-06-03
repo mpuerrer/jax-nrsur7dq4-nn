@@ -18,6 +18,7 @@ VENV_ROOT="/work/pi_mpuerrer_uri_edu/projects/jax-nrsur7dq4-nn-gh200-venv"
 # ── Environment ──────────────────────────────────────────────────────────
 ml load python/3.12.3
 ml load cuda/12.4.1
+ml load gsl/2.8
 
 echo "=== node    : $(hostname) ==="
 echo "=== arch    : $(uname -m) ==="
@@ -45,10 +46,16 @@ assert backend == "gpu", f"Expected gpu backend, got {backend!r}"
 print("GPU check PASSED")
 EOF
 
-# ── Project + bilby dependencies (skip gwsurrogate — not needed for GPU PE)
+# ── Project + bilby dependencies
 cd "${REPO_ROOT}"
 pip install -e .
 pip install bilby matplotlib pytest pytest-cov ruff
+
+# Set compiler flags so pip's build finds the headers
+export CFLAGS="-I$(gsl-config --prefix)/include"
+export LDFLAGS="-L$(gsl-config --prefix)/lib"
+
+pip install gwsurrogate
 
 # ── Smoke-test imports ────────────────────────────────────────────────────
 python - <<'EOF'
