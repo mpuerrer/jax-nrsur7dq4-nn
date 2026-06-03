@@ -709,9 +709,19 @@ def main():
                 )
 
     # ── Likelihood ────────────────────────────────────────────────────────
+    # Detect a cached sampling result so we can skip the GPU server when
+    # bilby is going to load it directly.  bilby appends injection info to
+    # the label so the exact filename isn't predictable; glob for any
+    # *_result.json in outdir instead.
+    import glob as _glob
+    _sampling_cached = (
+        not no_resume
+        and bool(_glob.glob(os.path.join(outdir, "*_result.json")))
+    )
+
     gpu_server_proc = None
     gpu_server_conns = None
-    if likelihood_backend == "gpu-batcher":
+    if likelihood_backend == "gpu-batcher" and not _sampling_cached:
         if waveform != "nn" or spin_convention != "t0":
             raise ValueError(
                 "likelihood_backend=gpu-batcher requires waveform=nn and "
@@ -740,6 +750,10 @@ def main():
             )
         )
     else:
+        if likelihood_backend == "gpu-batcher" and _sampling_cached:
+            print("[gpu-batcher] cached result found — skipping GPU server, "
+                  "using CPU likelihood for post-processing only",
+                  file=sys.stderr)
         likelihood = bilby.gw.GravitationalWaveTransient(
             interferometers=ifos,
             waveform_generator=waveform_generator,
