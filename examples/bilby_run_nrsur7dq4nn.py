@@ -715,7 +715,7 @@ def main():
     # *_result.json in outdir instead.
     import glob as _glob
     _sampling_cached = (
-        not no_resume
+        resume  # True when no_resume: false — bilby will load the cached result
         and bool(_glob.glob(os.path.join(outdir, "*_result.json")))
     )
 
