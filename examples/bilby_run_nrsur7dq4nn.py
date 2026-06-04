@@ -85,7 +85,7 @@ gpu_timing: false                 # gpu-batcher: log avg_gpu_rt/avg_inter_call p
 
 # ── Waveform ──────────────────────────────────────────────────────────────────
 nn_h5path: null              # path to NN surrogate h5 file; null → default path in package
-waveform: nn               # nn | lal-td
+waveform: nn               # nn | lal-td | lal-fd
 spin_convention: t0        # t0 | fref  (ignored for lal-td)
 post_remap: false          # remap t0 posterior to f_ref after sampling
 f_ref_remap_hz: null       # target f_ref for post_remap; null → reference_frequency
@@ -93,7 +93,7 @@ remap_backend: nn          # post_remap backend: nn | gwsurrogate
 
 # Inject with a different template than recovery (injection mode only).
 # null → use the recovery template (default).
-injection_waveform: null         # null | nn | lal-td
+injection_waveform: null         # null | nn | lal-td | lal-fd
 injection_spin_convention: t0    # t0 | fref  (used only when injection_waveform: nn)
 
 # ── Data / signal ─────────────────────────────────────────────────────────────
@@ -173,7 +173,7 @@ gpu_timing: false                 # gpu-batcher: log avg_gpu_rt/avg_inter_call p
 
 # ── Waveform ──────────────────────────────────────────────────────────────────
 nn_h5path: null              # path to NN surrogate h5 file; null → default path in package
-waveform: nn               # nn | lal-td
+waveform: nn               # nn | lal-td | lal-fd
 spin_convention: t0        # t0 | fref  (ignored for lal-td)
 post_remap: false          # remap t0 posterior to f_ref after sampling
 f_ref_remap_hz: null       # target f_ref for post_remap; null → reference_frequency
@@ -269,8 +269,8 @@ def main():
     parser.add_argument("--ntemps",   type=int,   default=None, help="Override: [bilby_mcmc] ntemps")
     parser.add_argument("--L1steps",  type=int,   default=None, help="Override: [bilby_mcmc] L1steps")
     parser.add_argument(
-        "--waveform", choices=["nn", "lal-td"], default=None,
-        help="Override: recovery template (nn | lal-td)",
+        "--waveform", choices=["nn", "lal-td", "lal-fd"], default=None,
+        help="Override: recovery template (nn | lal-td | lal-fd)",
     )
     parser.add_argument(
         "--spin-convention", choices=["t0", "fref"], default=None,
@@ -311,7 +311,7 @@ def main():
              "phase to injection values (injection mode only).",
     )
     parser.add_argument(
-        "--injection-waveform", choices=["nn", "lal-td"], default=None,
+        "--injection-waveform", choices=["nn", "lal-td", "lal-fd"], default=None,
         dest="injection_waveform",
         help="Override: template used to generate the injection signal "
              "(injection mode only). Defaults to the recovery template.",
@@ -421,12 +421,12 @@ def main():
               file=sys.stderr)
         sys.exit(1)
 
-    if waveform == "lal-td":
+    if waveform in ("lal-td", "lal-fd"):
         if post_remap:
-            print("Error: post_remap does not apply to waveform=lal-td: LAL is "
+            print(f"Error: post_remap does not apply to waveform={waveform}: LAL is "
                   "intrinsically in the f_ref spin convention.", file=sys.stderr)
             sys.exit(1)
-        # spin_convention is silently ignored for the LAL TD path
+        # spin_convention is silently ignored for both LAL paths
 
     if pin_mode not in ("none", "chirp-time-phase"):
         print(f"Error: pin_mode must be 'none' or 'chirp-time-phase', got: "
@@ -442,8 +442,8 @@ def main():
             print("Error: injection_waveform is only meaningful in injection "
                   "mode.", file=sys.stderr)
             sys.exit(1)
-        if injection_waveform not in ("nn", "lal-td"):
-            print(f"Error: injection_waveform must be 'nn' or 'lal-td', got: "
+        if injection_waveform not in ("nn", "lal-td", "lal-fd"):
+            print(f"Error: injection_waveform must be 'nn', 'lal-td', or 'lal-fd', got: "
                   f"{injection_waveform!r}", file=sys.stderr)
             sys.exit(1)
 
@@ -458,6 +458,8 @@ def main():
     # ── Label (spin convention suffix, waveform prefix) ───────────────────
     if waveform == "lal-td":
         label = f"{label_base}_lal_td"
+    elif waveform == "lal-fd":
+        label = f"{label_base}_lal_fd"
     else:
         label = f"{label_base}_{spin_convention}"
 
@@ -506,7 +508,7 @@ def main():
 
     # ── Waveform / source model ───────────────────────────────────────────
     def _build_wfg(wf_kind: str, spin_conv: str):
-        """Build a bilby WaveformGenerator for ``wf_kind`` ('nn' | 'lal-td')."""
+        """Build a bilby WaveformGenerator for ``wf_kind`` ('nn' | 'lal-td' | 'lal-fd')."""
         if wf_kind == "lal-td":
             wfa = dict(
                 duration=duration,
@@ -517,6 +519,17 @@ def main():
                 catch_waveform_errors=True,
             )
             src = lal_nrsur7dq4_td_frequency_domain
+        elif wf_kind == "lal-fd":
+            # Use bilby's built-in lal_binary_black_hole source which calls
+            # SimInspiralChooseFDWaveform — LAL applies its own TD→FD
+            # conditioning internally, distinct from our custom lal-td path.
+            wfa = dict(
+                waveform_approximant="NRSur7dq4",
+                reference_frequency=reference_frequency,
+                minimum_frequency=minimum_frequency,
+                catch_waveform_errors=True,
+            )
+            src = bilby.gw.source.lal_binary_black_hole
         else:
             nn_h5path = cfg_get(cfg, "nn_h5path", None)
             geo = (NRSur7dq4NNModelGeometric(h5path=nn_h5path) if nn_h5path
