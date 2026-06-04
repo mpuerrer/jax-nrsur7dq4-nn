@@ -48,8 +48,10 @@ start_time_offset: 2.0     # seconds  (start_time = trigger_time - start_time_of
 
 # ── Priors ────────────────────────────────────────────────────────────────────
 # NRSur7dq4 validity: mass_ratio in [1/4, 1], spins in [0, 0.8]
-# chirp_mass and luminosity_distance bounds are event-specific
-chirp_mass_min: 10.0
+# f_ref=20 Hz requires M_total > ~50 Msun (omega_min=0.0154 rad).
+# At q=1 that means chirp_mass > ~21 Msun; 20.0 is a safe floor.
+# chirp_mass and luminosity_distance bounds are event-specific.
+chirp_mass_min: 20.0
 chirp_mass_max: 60.0
 luminosity_distance_min: 10.0
 luminosity_distance_max: 2000.0

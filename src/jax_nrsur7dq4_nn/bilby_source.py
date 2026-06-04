@@ -630,14 +630,21 @@ def lal_nrsur7dq4_td_frequency_domain(
     m2_kg = float(mass_2) * lal.MSUN_SI
     dist_m = float(luminosity_distance) * 1e6 * lal.PC_SI
 
-    hp_ts, hc_ts = lalsim.SimInspiralChooseTDWaveform(
-        m1_kg, m2_kg,
-        float(s1x), float(s1y), float(s1z),
-        float(s2x), float(s2y), float(s2z),
-        dist_m, float(iota), float(phase),
-        0.0, 0.0, 0.0,
-        dt, lal_f_min, f_ref, wfdict, approx,
-    )
+    try:
+        hp_ts, hc_ts = lalsim.SimInspiralChooseTDWaveform(
+            m1_kg, m2_kg,
+            float(s1x), float(s1y), float(s1z),
+            float(s2x), float(s2y), float(s2z),
+            dist_m, float(iota), float(phase),
+            0.0, 0.0, 0.0,
+            dt, lal_f_min, f_ref, wfdict, approx,
+        )
+    except RuntimeError:
+        # NRSur7dq4 raises RuntimeError (XLAL domain error) when the requested
+        # f_low/f_ref is below the surrogate's minimum omega for the given
+        # mass/spin configuration.  Return None so bilby maps this sample to
+        # -inf log-likelihood and the sampler skips it.
+        return None
     hp_raw = np.asarray(hp_ts.data.data, dtype=np.float64)
     hc_raw = np.asarray(hc_ts.data.data, dtype=np.float64)
     epoch = hp_ts.epoch.gpsSeconds + hp_ts.epoch.gpsNanoSeconds * 1e-9
