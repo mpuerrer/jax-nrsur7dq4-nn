@@ -776,6 +776,34 @@ def main():
         else likelihood
     )
 
+    # ── Post-processing conversion function ──────────────────────────────
+    # Mutable ref so the conversion_fn can stop the GPU server before bilby
+    # spawns its post-processing worker pool.  The GPU server holds the JAX
+    # model (~4-8 GB CPU RAM); freeing it before 64 SNR-computation workers
+    # spawn prevents OOM on 128 GB nodes.
+    _gpu_server_ref = {"proc": gpu_server_proc, "conns": gpu_server_conns}
+
+    def _conversion_fn(s, likelihood=None, priors=None, npool=1):
+        # Stop the GPU server as the first thing in post-processing so its
+        # memory is released before bilby's SNR/per-detector worker pool starts.
+        if _gpu_server_ref["proc"] is not None:
+            from jax_nrsur7dq4_nn.gpu_likelihood_server import (
+                stop_gpu_server as _stop)
+            print("[gpu-batcher] stopping GPU server before post-processing",
+                  file=sys.stderr)
+            _stop(_gpu_server_ref["proc"], _gpu_server_ref["conns"],
+                  timeout=30.0)
+            _gpu_server_ref["proc"] = None
+            _gpu_server_ref["conns"] = None
+        # Cap post-processing pool: bilby passes npool=<sampling_npool> (e.g.
+        # 64) but each worker holds a CPU waveform + bilby/LAL overhead; 16
+        # workers is plenty for SNR computation and avoids RAM exhaustion.
+        _postproc_npool = min(npool, 16) if likelihood_backend == "gpu-batcher" \
+            else npool
+        return bilby.gw.conversion.generate_all_bbh_parameters(
+            s, likelihood=_postproc_likelihood, priors=priors,
+            npool=_postproc_npool)
+
     # ── Sampling ──────────────────────────────────────────────────────────
     common_kwargs = dict(
         likelihood=likelihood,
@@ -784,17 +812,7 @@ def main():
         resume=resume,
         outdir=outdir,
         label=label,
-        # Route post-processing through _postproc_likelihood (a standard CPU
-        # GravitationalWaveTransient for the gpu-batcher path, or the sampling
-        # likelihood itself for the cpu path).  This gives bilby full access to
-        # waveform_generator, compute_snrs, and compute_per_detector_log_
-        # likelihood so SNRs and per-detector Bayes factors are populated.
-        conversion_function=(
-            lambda s, likelihood=None, priors=None, npool=1,
-                   _lk=_postproc_likelihood:
-            bilby.gw.conversion.generate_all_bbh_parameters(
-                s, likelihood=_lk, priors=priors, npool=npool)
-        ),
+        conversion_function=_conversion_fn,
     )
     if mode == "injection":
         common_kwargs["injection_parameters"] = injection_parameters
@@ -821,10 +839,12 @@ def main():
                 **common_kwargs,
             )
     finally:
-        if gpu_server_proc is not None:
+        if _gpu_server_ref.get("proc") is not None:
             from jax_nrsur7dq4_nn.gpu_likelihood_server import stop_gpu_server
             print("[gpu-batcher] shutting down GPU server", file=sys.stderr)
-            stop_gpu_server(gpu_server_proc, gpu_server_conns, timeout=30.0)
+            stop_gpu_server(_gpu_server_ref["proc"], _gpu_server_ref["conns"],
+                            timeout=30.0)
+            _gpu_server_ref["proc"] = None
 
     # Strip the non-serializable JAX model from metadata so bilby can save
     # as JSON (portable across astropy / dill versions). The gpu-batcher
