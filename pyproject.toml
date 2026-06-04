@@ -28,6 +28,7 @@ dev = [
     "gwsurrogate",    # for end-to-end comparison tests
     "lalsuite",
     "pyyaml",
+    "gwpy",
 ]
 
 [tool.setuptools.packages.find]
