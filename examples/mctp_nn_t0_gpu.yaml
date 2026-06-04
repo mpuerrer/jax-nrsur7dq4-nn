@@ -57,4 +57,6 @@ luminosity_distance_min: 10.0
 luminosity_distance_max: 2000.0
 
 no_resume: false
+no_plot: true
+sampling_only: true   # GPU node does sampling only; re-run on CPU for post-processing
 quick: false

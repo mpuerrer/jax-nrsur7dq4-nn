@@ -137,6 +137,7 @@ pin_mode: none             # none | chirp-time-phase
 # ── Misc ──────────────────────────────────────────────────────────────────────
 no_resume: false
 no_plot: false              # skip result.plot_corner() (slow for large posteriors)
+sampling_only: false        # sampling only: skip SNR/per-detector/corner/remap (run post-processing on a CPU node)
 quick: false
 """
 
@@ -202,6 +203,7 @@ luminosity_distance_max: 10000.0
 # ── Misc ──────────────────────────────────────────────────────────────────────
 no_resume: false
 no_plot: false              # skip result.plot_corner() (slow for large posteriors)
+sampling_only: false        # sampling only: skip SNR/per-detector/corner/remap (run post-processing on a CPU node)
 quick: false
 """
 
@@ -289,7 +291,8 @@ def main():
         "--resume", action=argparse.BooleanOptionalAction, default=None,
         help="Override: resume from checkpoint "
              "(--no-resume to disable even if YAML says no_resume: false
-no_plot: false              # skip result.plot_corner() (slow for large posteriors))",
+no_plot: false              # skip result.plot_corner() (slow for large posteriors)
+sampling_only: false        # sampling only: skip SNR/per-detector/corner/remap (run post-processing on a CPU node))",
     )
     parser.add_argument(
         "--quick", action=argparse.BooleanOptionalAction, default=None,
@@ -375,6 +378,7 @@ no_plot: false              # skip result.plot_corner() (slow for large posterio
     f_ref_remap_hz   = resolve(args.f_ref_remap_hz,  "f_ref_remap_hz",   None)
     remap_backend    = str(resolve(None,              "remap_backend",    "nn"))
     no_plot          = bool(resolve(None,             "no_plot",          False))
+    sampling_only    = bool(resolve(None,             "sampling_only",    False))
     quick            = resolve(args.quick,           "quick",            False)
     pin_mode         = resolve(args.pin_mode,        "pin_mode",         "none")
     injection_waveform        = resolve(args.injection_waveform,        "injection_waveform",        None)
@@ -720,7 +724,8 @@ no_plot: false              # skip result.plot_corner() (slow for large posterio
     import glob as _glob
     _sampling_cached = (
         resume  # True when no_resume: false
-no_plot: false              # skip result.plot_corner() (slow for large posteriors) — bilby will load the cached result
+no_plot: false              # skip result.plot_corner() (slow for large posteriors)
+sampling_only: false        # sampling only: skip SNR/per-detector/corner/remap (run post-processing on a CPU node) — bilby will load the cached result
         and bool(_glob.glob(os.path.join(outdir, "*_result.json")))
     )
 
@@ -800,6 +805,12 @@ no_plot: false              # skip result.plot_corner() (slow for large posterio
                   timeout=30.0)
             _gpu_server_ref["proc"] = None
             _gpu_server_ref["conns"] = None
+        if sampling_only:
+            # Skip SNR and per-detector computation entirely; just convert
+            # parameters so bilby can save the result.  Run post-processing
+            # on a CPU node by re-running with the cached result.
+            return bilby.gw.conversion.generate_all_bbh_parameters(
+                s, likelihood=None, priors=priors, npool=1)
         # Cap post-processing pool: bilby passes npool=<sampling_npool> (e.g.
         # 64) but each worker holds a CPU waveform + bilby/LAL overhead; 16
         # workers is plenty for SNR computation and avoids RAM exhaustion.
@@ -863,13 +874,13 @@ no_plot: false              # skip result.plot_corner() (slow for large posterio
 
     ifos.to_pickle(outdir=outdir, label=label)
 
-    if not no_plot:
+    if not no_plot and not sampling_only:
         result.plot_corner()
 
     # ── Post-sampling: spin-convention follow-up ──────────────────────────
     result_path = os.path.join(outdir, f"{label}_result.json")
 
-    if post_remap:
+    if post_remap and not sampling_only:
         import subprocess
         f_ref_target = f_ref_remap_hz if f_ref_remap_hz is not None else reference_frequency
         remap_script = os.path.join(
