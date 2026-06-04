@@ -290,9 +290,7 @@ def main():
     parser.add_argument(
         "--resume", action=argparse.BooleanOptionalAction, default=None,
         help="Override: resume from checkpoint "
-             "(--no-resume to disable even if YAML says no_resume: false
-no_plot: false              # skip result.plot_corner() (slow for large posteriors)
-sampling_only: false        # sampling only: skip SNR/per-detector/corner/remap (run post-processing on a CPU node))",
+             "(--no-resume to disable even if YAML says no_resume: false)",
     )
     parser.add_argument(
         "--quick", action=argparse.BooleanOptionalAction, default=None,
@@ -733,9 +731,7 @@ sampling_only: false        # sampling only: skip SNR/per-detector/corner/remap 
     # *_result.json in outdir instead.
     import glob as _glob
     _sampling_cached = (
-        resume  # True when no_resume: false
-no_plot: false              # skip result.plot_corner() (slow for large posteriors)
-sampling_only: false        # sampling only: skip SNR/per-detector/corner/remap (run post-processing on a CPU node) — bilby will load the cached result
+        resume  # True when no_resume: false — bilby will load the cached result
         and bool(_glob.glob(os.path.join(outdir, "*_result.json")))
     )
 
