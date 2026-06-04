@@ -300,6 +300,13 @@ sampling_only: false        # sampling only: skip SNR/per-detector/corner/remap 
              "(--no-quick to disable even if YAML says quick: true)",
     )
     parser.add_argument(
+        "--sampling-only", action=argparse.BooleanOptionalAction, default=None,
+        dest="sampling_only",
+        help="Override: --sampling-only skips post-processing; "
+             "--no-sampling-only forces post-processing even if YAML says "
+             "sampling_only: true (use on CPU job to process a GPU result).",
+    )
+    parser.add_argument(
         "--pin-mode", choices=["none", "chirp-time-phase"], default=None,
         dest="pin_mode",
         help="Override: pin all params except chirp_mass / geocent_time / "
@@ -378,7 +385,7 @@ sampling_only: false        # sampling only: skip SNR/per-detector/corner/remap 
     f_ref_remap_hz   = resolve(args.f_ref_remap_hz,  "f_ref_remap_hz",   None)
     remap_backend    = str(resolve(None,              "remap_backend",    "nn"))
     no_plot          = bool(resolve(None,             "no_plot",          False))
-    sampling_only    = bool(resolve(None,             "sampling_only",    False))
+    sampling_only    = bool(resolve(args.sampling_only, "sampling_only",   False))
     quick            = resolve(args.quick,           "quick",            False)
     pin_mode         = resolve(args.pin_mode,        "pin_mode",         "none")
     injection_waveform        = resolve(args.injection_waveform,        "injection_waveform",        None)
