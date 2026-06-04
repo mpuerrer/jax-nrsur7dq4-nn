@@ -516,6 +516,7 @@ sampling_only: false        # sampling only: skip SNR/per-detector/corner/remap 
                 reference_frequency=reference_frequency,
                 minimum_frequency=minimum_frequency,
                 lal_f_min=0.0,
+                catch_waveform_errors=True,
             )
             src = lal_nrsur7dq4_td_frequency_domain
         else:
@@ -529,10 +530,12 @@ sampling_only: false        # sampling only: skip SNR/per-detector/corner/remap 
                 sampling_frequency=sampling_frequency,
                 reference_frequency=reference_frequency,
                 spin_remap_backend=backend,
+                catch_waveform_errors=True,
             )
             if backend == "gwsurrogate":
                 wfa["gwsurrogate_dyn_sur"] = LazyDynSur()
             src = nrsur7dq4_nn_frequency_domain
+
         return bilby.gw.WaveformGenerator(
             duration=duration,
             sampling_frequency=sampling_frequency,
