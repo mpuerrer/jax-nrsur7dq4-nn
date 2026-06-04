@@ -136,6 +136,7 @@ pin_mode: none             # none | chirp-time-phase
 
 # ── Misc ──────────────────────────────────────────────────────────────────────
 no_resume: false
+no_plot: false              # skip result.plot_corner() (slow for large posteriors)
 quick: false
 """
 
@@ -200,6 +201,7 @@ luminosity_distance_max: 10000.0
 
 # ── Misc ──────────────────────────────────────────────────────────────────────
 no_resume: false
+no_plot: false              # skip result.plot_corner() (slow for large posteriors)
 quick: false
 """
 
@@ -286,7 +288,8 @@ def main():
     parser.add_argument(
         "--resume", action=argparse.BooleanOptionalAction, default=None,
         help="Override: resume from checkpoint "
-             "(--no-resume to disable even if YAML says no_resume: false)",
+             "(--no-resume to disable even if YAML says no_resume: false
+no_plot: false              # skip result.plot_corner() (slow for large posteriors))",
     )
     parser.add_argument(
         "--quick", action=argparse.BooleanOptionalAction, default=None,
@@ -371,6 +374,7 @@ def main():
     post_remap       = resolve(args.post_remap,      "post_remap",       False)
     f_ref_remap_hz   = resolve(args.f_ref_remap_hz,  "f_ref_remap_hz",   None)
     remap_backend    = str(resolve(None,              "remap_backend",    "nn"))
+    no_plot          = bool(resolve(None,             "no_plot",          False))
     quick            = resolve(args.quick,           "quick",            False)
     pin_mode         = resolve(args.pin_mode,        "pin_mode",         "none")
     injection_waveform        = resolve(args.injection_waveform,        "injection_waveform",        None)
@@ -715,7 +719,8 @@ def main():
     # *_result.json in outdir instead.
     import glob as _glob
     _sampling_cached = (
-        resume  # True when no_resume: false — bilby will load the cached result
+        resume  # True when no_resume: false
+no_plot: false              # skip result.plot_corner() (slow for large posteriors) — bilby will load the cached result
         and bool(_glob.glob(os.path.join(outdir, "*_result.json")))
     )
 
@@ -858,7 +863,8 @@ def main():
 
     ifos.to_pickle(outdir=outdir, label=label)
 
-    result.plot_corner()
+    if not no_plot:
+        result.plot_corner()
 
     # ── Post-sampling: spin-convention follow-up ──────────────────────────
     result_path = os.path.join(outdir, f"{label}_result.json")
