@@ -26,6 +26,7 @@ echo "Submitted GPU sampling job : ${GPU_JOB}"
 
 CPU_JOB=$(sbatch --parsable \
     --dependency=afterok:${GPU_JOB} \
+    --time=0:30:00 \
     "${CPU_SCRIPT}" "$@" --no-sampling-only)
 echo "Submitted CPU post-proc job: ${CPU_JOB}  (depends on ${GPU_JOB})"
 
