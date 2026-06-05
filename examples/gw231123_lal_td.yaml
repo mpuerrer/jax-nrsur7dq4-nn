@@ -36,10 +36,10 @@ start_time_offset: 2.0
 #
 # SPIN CAVEAT: NRSur7dq4 via LAL also has spin limit <= 0.8; the posterior
 #   prefers chi1 ~ 0.90, so results are truncated at the spin boundary.
-chirp_mass_min: 50.0
+chirp_mass_min: 100.0
 chirp_mass_max: 150.0
 luminosity_distance_min: 100.0
-luminosity_distance_max: 10000.0
+luminosity_distance_max: 4000.0
 
 # ── Misc ──────────────────────────────────────────────────────────────────────
 no_resume: false

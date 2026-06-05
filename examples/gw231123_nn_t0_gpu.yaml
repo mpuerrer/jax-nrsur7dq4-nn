@@ -57,10 +57,10 @@ start_time_offset: 2.0     # seconds; merger peaks near segment midpoint
 #
 # Mass ratio: NRSur7dq4 validity requires q >= 0.25.  Some models (XO4a)
 #   show support down to q ~ 0.23; the prior will be floored at q=0.25.
-chirp_mass_min: 50.0
+chirp_mass_min: 100.0
 chirp_mass_max: 150.0
 luminosity_distance_min: 100.0
-luminosity_distance_max: 10000.0
+luminosity_distance_max: 4000.0
 
 # ── Misc ──────────────────────────────────────────────────────────────────────
 no_resume: false
