@@ -27,7 +27,7 @@ f_ref_remap_hz: null       # null → reference_frequency = 20 Hz
 remap_backend: gwsurrogate
 
 # ── Data ──────────────────────────────────────────────────────────────────────
-event: "GW231123"          # GPS peak: ~1384782888.62 s (H1+L1 average, arXiv:2507.08219)
+event: "GW231123_135430"          # GPS peak: ~1384782888.62 s (H1+L1 average, arXiv:2507.08219)
 detectors: [H1, L1]
 duration: 4.0              # seconds; signal is only ~0.5 s long at these masses
 sampling_frequency: 2048.0 # Hz
