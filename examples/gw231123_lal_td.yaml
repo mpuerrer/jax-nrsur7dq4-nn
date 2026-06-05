@@ -1,0 +1,46 @@
+# ── Mode ──────────────────────────────────────────────────────────────────────
+mode: real-event
+
+# ── Output ────────────────────────────────────────────────────────────────────
+outdir: outdir_nrsur7dq4nn_gw231123_lal_td
+label: nrsur7dq4nn_gw231123_lal_td
+
+# ── Sampler ───────────────────────────────────────────────────────────────────
+sampler: dynesty
+npool: 60
+npoints: 1000
+naccept: 60
+maxmcmc: 5000
+dlogz: 0.1
+
+likelihood_backend: bilby-cpu
+
+# ── Waveform ──────────────────────────────────────────────────────────────────
+waveform: lal-td           # SimInspiralChooseTDWaveform + custom peak-align/Tukey/FFT
+
+# ── Data ──────────────────────────────────────────────────────────────────────
+event: "GW231123"
+detectors: [H1, L1]
+duration: 4.0
+sampling_frequency: 2048.0
+minimum_frequency: 20.0
+reference_frequency: 20.0
+roll_off: 1.0
+psd_duration: 1024
+psd_gap: 0.0
+start_time_offset: 2.0
+
+# ── Priors ────────────────────────────────────────────────────────────────────
+# See gw231123_nn_t0_gpu.yaml for full derivation.
+# Same bounds used across all three GW231123 configs for direct comparison.
+#
+# SPIN CAVEAT: NRSur7dq4 via LAL also has spin limit <= 0.8; the posterior
+#   prefers chi1 ~ 0.90, so results are truncated at the spin boundary.
+chirp_mass_min: 50.0
+chirp_mass_max: 150.0
+luminosity_distance_min: 100.0
+luminosity_distance_max: 10000.0
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
+no_resume: false
+quick: false

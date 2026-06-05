@@ -1,0 +1,69 @@
+# ── Mode ──────────────────────────────────────────────────────────────────────
+mode: real-event           # injection | real-event
+
+# ── Output ────────────────────────────────────────────────────────────────────
+outdir: outdir_nrsur7dq4nn_gw231123_nn_t0_gpu
+label: nrsur7dq4nn_gw231123_nn_t0_gpu
+
+# ── Sampler ───────────────────────────────────────────────────────────────────
+sampler: dynesty
+npool: 64
+npoints: 1000
+naccept: 60
+maxmcmc: 5000
+dlogz: 0.1
+
+# ── Likelihood backend ────────────────────────────────────────────────────────
+likelihood_backend: gpu-batcher
+gpu_batch_window_ms: 2.0
+gpu_max_batch: 64
+
+# ── Waveform ──────────────────────────────────────────────────────────────────
+nn_h5path: /work/pi_mpuerrer_uri_edu/projects/NRSur7dq4_NN.h5
+waveform: nn
+spin_convention: t0
+post_remap: true
+f_ref_remap_hz: null       # null → reference_frequency = 20 Hz
+remap_backend: gwsurrogate
+
+# ── Data ──────────────────────────────────────────────────────────────────────
+event: "GW231123"          # GPS peak: ~1384782888.62 s (H1+L1 average, arXiv:2507.08219)
+detectors: [H1, L1]
+duration: 4.0              # seconds; signal is only ~0.5 s long at these masses
+sampling_frequency: 2048.0 # Hz
+minimum_frequency: 20.0    # Hz
+reference_frequency: 20.0  # Hz
+roll_off: 1.0              # Tukey roll-off (seconds)
+psd_duration: 1024
+psd_gap: 0.0
+start_time_offset: 2.0     # seconds; merger peaks near segment midpoint
+
+# ── Priors ────────────────────────────────────────────────────────────────────
+# Event summary (arXiv:2507.08219, Table 2/3, NRSur column):
+#   M_total ~ 236 Msun, M_chirp ~ 102 Msun, q ~ 0.74 (combined median)
+#   D_L ~ 2.2 Gpc, chi1 ~ 0.90, chi2 ~ 0.80, SNR ~ 20.7
+#
+# chirp_mass: [50, 150] covers the full 90% CI across all five models
+#   (individual models span ~70-130 Msun; generous margin on both sides).
+#   f_ref=20 Hz check: even at M_total=190, q=0.25 → omega=0.059 >> 0.0154 ✓
+#
+# luminosity_distance: [100, 10000] Mpc covers 0.6-4.7 Gpc (90% CI range
+#   across models), with margin.
+#
+# SPIN CAVEAT: NRSur7dq4 is only valid for spins <= 0.8, but the posterior
+#   strongly prefers chi1 ~ 0.90.  The script constrains the spin prior to
+#   [0, 0.8] (NRSur validity), truncating the posterior at the spin boundary.
+#   Results should be interpreted with this limitation in mind.
+#
+# Mass ratio: NRSur7dq4 validity requires q >= 0.25.  Some models (XO4a)
+#   show support down to q ~ 0.23; the prior will be floored at q=0.25.
+chirp_mass_min: 50.0
+chirp_mass_max: 150.0
+luminosity_distance_min: 100.0
+luminosity_distance_max: 10000.0
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
+no_resume: false
+no_plot: true
+sampling_only: true        # GPU node does sampling only; re-run on CPU for post-processing
+quick: false
