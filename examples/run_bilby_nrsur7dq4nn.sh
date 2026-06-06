@@ -27,6 +27,7 @@ VENV_ROOT="/work/pi_mpuerrer_uri_edu/projects/jax-nrsur7dq4-nn/test_jax_nrsur"
 
 ml load uri/main
 ml load Python/3.10.4-GCCcore-11.3.0-bare
+ml load GSL/2.8-GCC-13.3.0
 source "${VENV_ROOT}/bin/activate"
 
 export OMP_NUM_THREADS=1
