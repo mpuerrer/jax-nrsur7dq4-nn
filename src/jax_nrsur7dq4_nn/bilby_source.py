@@ -428,8 +428,16 @@ def nrsur7dq4_nn_frequency_domain(
     # evolves from that epoch. For the ``t0`` backend, t_ref is None and the
     # NN's natural t[0] frame is used (no orbphase shift, no quaternion
     # rotation).
-    t_ref_M = _remap_info["t_ref"]
-    anchor_frame = t_ref_M is not None
+    #
+    # t_ref_M must be a JAX scalar (not Python float) when non-None: eqx.filter_jit
+    # treats Python scalars as static, so a fresh compilation would fire on every
+    # likelihood evaluation when t_ref drifts (~8s/call vs ~20ms steady-state).
+    # ``None`` and tracer are distinct trace types, so the t0 path keeps its own
+    # compiled trace and is unaffected.
+    t_ref_M_val = _remap_info["t_ref"]
+    anchor_frame = t_ref_M_val is not None
+    t_ref_M = (jnp.asarray(t_ref_M_val, dtype=jnp.float64)
+               if anchor_frame else None)
 
     # ── 3-5. JIT'd block: model eval → amp/mask/window → FFT → interp ──
     # Pre-build all dynamic JAX arrays so eqx.filter_jit treats them as
