@@ -45,15 +45,44 @@ convention used by gwsurrogate/LAL.
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 from bilby.gw.conversion import bilby_to_lalsimulation_spins
 from bilby.core.utils.constants import solar_mass as SOLAR_MASS_KG
+
+from jax_nrsur7dq4_nn.fref import WaveformDomainError
 
 _MTSUN_SI: float = 4.925491025543576e-06
 _MPC_SI: float = 3.085677581491367e+22
 _C_SI: float = 299792458.0
 
 _JIT_NN_FD_PIPELINE_CACHE: dict = {}
+
+# Running tally of rejected parameter points, keyed by reason. A point is
+# rejected when the surrogate cannot produce a waveform for it (spin remap out
+# of domain, or non-finite output); the source model then returns ``None`` so
+# bilby assigns -inf log-likelihood and the sampler moves on. The count gives a
+# sense of how much prior volume is being truncated.
+_REJECT_COUNTS: dict[str, int] = {}
+
+
+def _warn_rejected(reason: str, detail: str) -> None:
+    """Log a rate-limited warning that a parameter point was rejected.
+
+    During sampling the same out-of-domain region can be hit many thousands of
+    times; logging every occurrence would flood the log. Emit on the 1st, 2nd,
+    5th, then once per power-of-ten decade (10, 20, 50, 100, ...) so the user
+    keeps visibility of the running count without the spam.
+    """
+    n = _REJECT_COUNTS.get(reason, 0) + 1
+    _REJECT_COUNTS[reason] = n
+    decade = 10 ** int(np.floor(np.log10(n)))
+    if n in (1, 2, 5) or n % decade == 0:
+        logging.getLogger("bilby").warning(
+            "NRSur7dq4NN: rejected point (%s), occurrence #%d: %s",
+            reason, n, detail,
+        )
 
 
 def _get_jit_nn_fd_pipeline(model):
@@ -376,36 +405,47 @@ def nrsur7dq4_nn_frequency_domain(
 
     spin_remap_backend = kwargs.get("spin_remap_backend", "t0")
 
-    if spin_remap_backend == "t0":
-        sur_params_remap = np.concatenate(
-            [[q], chiA_at_fref, chiB_at_fref]
-        )
-        _remap_info = {"t_ref": None}
-    elif spin_remap_backend == "gwsurrogate":
-        dyn_sur = kwargs.get("gwsurrogate_dyn_sur") or _process_dyn_sur
-        if dyn_sur is None:
-            raise RuntimeError(
-                "spin_remap_backend='gwsurrogate' requires a gwsurrogate "
-                "dynamics surrogate. Pass gwsurrogate_dyn_sur in "
-                "waveform_arguments, or call set_process_dyn_sur() / "
-                "init_process_gwsurrogate() before evaluating the likelihood."
+    # The remap backends can request a spin state the surrogate cannot
+    # represent (e.g. a low-total-mass system whose waveform starts above the
+    # requested reference_frequency, so omega_ref < omega_0). Such points raise
+    # WaveformDomainError; we reject them by returning None so bilby assigns
+    # -inf log-likelihood and the sampler moves on, rather than crashing the
+    # whole run. Config errors (unknown backend, missing dyn_sur) are *not*
+    # WaveformDomainError and still propagate.
+    try:
+        if spin_remap_backend == "t0":
+            sur_params_remap = np.concatenate(
+                [[q], chiA_at_fref, chiB_at_fref]
             )
-        from jax_nrsur7dq4_nn.fref import find_input_spins_gwsur
-        sur_params_remap, _remap_info = find_input_spins_gwsur(
-            dyn_sur, q, chiA_at_fref, chiB_at_fref,
-            f_ref_Hz=f_ref, M_total_Msun=M_total,
-        )
-    elif spin_remap_backend == "newton":
-        from jax_nrsur7dq4_nn.fref import find_input_spins_at_fref_Hz
-        sur_params_remap, _remap_info = find_input_spins_at_fref_Hz(
-            geometric_model, q, chiA_at_fref, chiB_at_fref,
-            f_ref_Hz=f_ref, M_total_Msun=M_total,
-        )
-    else:
-        raise ValueError(
-            f"Unknown spin_remap_backend={spin_remap_backend!r}. "
-            "Choose 't0', 'gwsurrogate', or 'newton'."
-        )
+            _remap_info = {"t_ref": None}
+        elif spin_remap_backend == "gwsurrogate":
+            dyn_sur = kwargs.get("gwsurrogate_dyn_sur") or _process_dyn_sur
+            if dyn_sur is None:
+                raise RuntimeError(
+                    "spin_remap_backend='gwsurrogate' requires a gwsurrogate "
+                    "dynamics surrogate. Pass gwsurrogate_dyn_sur in "
+                    "waveform_arguments, or call set_process_dyn_sur() / "
+                    "init_process_gwsurrogate() before evaluating the likelihood."
+                )
+            from jax_nrsur7dq4_nn.fref import find_input_spins_gwsur
+            sur_params_remap, _remap_info = find_input_spins_gwsur(
+                dyn_sur, q, chiA_at_fref, chiB_at_fref,
+                f_ref_Hz=f_ref, M_total_Msun=M_total,
+            )
+        elif spin_remap_backend == "newton":
+            from jax_nrsur7dq4_nn.fref import find_input_spins_at_fref_Hz
+            sur_params_remap, _remap_info = find_input_spins_at_fref_Hz(
+                geometric_model, q, chiA_at_fref, chiB_at_fref,
+                f_ref_Hz=f_ref, M_total_Msun=M_total,
+            )
+        else:
+            raise ValueError(
+                f"Unknown spin_remap_backend={spin_remap_backend!r}. "
+                "Choose 't0', 'gwsurrogate', or 'newton'."
+            )
+    except WaveformDomainError as exc:
+        _warn_rejected("spin remap out of domain", str(exc))
+        return None
 
     sur_params = jnp.asarray(sur_params_remap, dtype=jnp.float64)
 
@@ -462,6 +502,17 @@ def nrsur7dq4_nn_frequency_domain(
     )
     h_plus = np.array(h_plus_j)
     h_cross = np.array(h_cross_j)
+
+    # Guard against non-finite output (e.g. NN extrapolation blow-up at the
+    # edge of the training range). Reject the point rather than feeding NaN/inf
+    # into the likelihood, which would poison the evidence integral.
+    if not (np.all(np.isfinite(h_plus)) and np.all(np.isfinite(h_cross))):
+        _warn_rejected(
+            "non-finite waveform",
+            f"q={q:.4f}, M_total={M_total:.2f} Msun, "
+            f"backend={spin_remap_backend}",
+        )
+        return None
 
     return dict(plus=h_plus, cross=h_cross)
 

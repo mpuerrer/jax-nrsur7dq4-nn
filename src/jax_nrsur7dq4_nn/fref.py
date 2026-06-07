@@ -37,6 +37,28 @@ MTSUN_SI: float = 4.925491025543576e-06
 """G * M_sun / c^3 in seconds — converts solar masses to geometric time."""
 
 
+# ── Exceptions ───────────────────────────────────────────────────────────
+
+
+class WaveformDomainError(ValueError):
+    """Raised when a spin/frequency request is outside the surrogate's domain.
+
+    Covers parameter points the surrogate genuinely cannot represent — mass
+    ratio or spin magnitude out of range, or a reference frequency below the
+    surrogate's start frequency / above its safe inspiral cutoff. The surrogate
+    has a fixed duration in geometric units, so its start frequency in Hz scales
+    as ``1/M``: for a *low*-total-mass system the waveform begins above a fixed
+    ``f_ref`` (e.g. 20 Hz), so ``omega_ref = pi * f_ref * M_sec`` falls below
+    ``omega_0`` and the spins cannot be requested there.
+
+    Subclasses :class:`ValueError` so existing ``pytest.raises(ValueError, ...)``
+    checks and any ValueError-based callers keep working. Callers such as the
+    bilby source model can catch this specific type to *reject* a parameter
+    point (return ``None`` → ``-inf`` log-likelihood) instead of crashing the
+    whole run.
+    """
+
+
 # ── Internal helpers ─────────────────────────────────────────────────────
 
 _OMEGA_SAFETY_FRACTION: float = 0.8
@@ -193,12 +215,12 @@ def _spins_at_time(
 def _validate_inputs(q: float, chiA: Array, chiB: Array) -> None:
     """Check parameter bounds."""
     if q < 1.0 or q > 4.0:
-        raise ValueError(f"Mass ratio q={q} out of range [1, 4].")
+        raise WaveformDomainError(f"Mass ratio q={q} out of range [1, 4].")
     chiA_np = np.asarray(chiA)
     chiB_np = np.asarray(chiB)
     for name, chi in [("chiA", chiA_np), ("chiB", chiB_np)]:
         if np.any(np.abs(chi) > 0.8):
-            raise ValueError(
+            raise WaveformDomainError(
                 f"|{name}| components must be <= 0.8, got {chi}."
             )
 
@@ -210,13 +232,13 @@ def _validate_omega_ref(omega_ref: float, omega: Array) -> None:
     omega_peak = float(np.asarray(omega).max())
     f_gw_max = omega_max_safe / np.pi
     if omega_ref < omega_min:
-        raise ValueError(
+        raise WaveformDomainError(
             f"omega_ref={omega_ref:.6f} is below the model's minimum "
             f"orbital frequency {omega_min:.6f} (1/M). "
             f"Try a higher reference frequency."
         )
     if omega_ref > omega_max_safe:
-        raise ValueError(
+        raise WaveformDomainError(
             f"omega_ref={omega_ref:.6f} exceeds the safe inspiral cutoff "
             f"{omega_max_safe:.6f} (1/M) "
             f"({100*_OMEGA_SAFETY_FRACTION:.0f}% of peak omega "
@@ -231,7 +253,7 @@ def _validate_tref(t_ref: float, t_native: Array) -> None:
     t_min = float(t_native[0])
     t_max = float(t_native[-1])
     if t_ref < t_min or t_ref > t_max:
-        raise ValueError(
+        raise WaveformDomainError(
             f"t_ref={t_ref:.1f} is outside the model's time range "
             f"[{t_min:.1f}, {t_max:.1f}] (M)."
         )
@@ -607,10 +629,28 @@ def find_input_spins_gwsur(
             "The gwsurrogate internal API may have changed. "
             "Obtain dyn_sur via: sur._sur_dimless.dynamics_sur"
         ) from exc
+    except Exception as exc:
+        # gwsurrogate raises a bare Exception when omega_ref is outside the
+        # surrogate's dynamics range (e.g. "omega_ref < omega_0, too small!"
+        # for a low-total-mass system whose waveform starts above this f_ref).
+        # Re-raise as a typed domain error so callers can reject the point
+        # instead of crashing.
+        raise WaveformDomainError(
+            f"gwsurrogate spin remap out of domain for q={float(q):.4f}, "
+            f"M_total={M_total_Msun:.2f} Msun, f_ref={f_ref_Hz:.3f} Hz "
+            f"(omega_ref={omega_ref:.5f} 1/M): {exc}"
+        ) from exc
 
-    _, _, chiA_traj, chiB_traj, _ = dyn_sur(
-        q, chiA.copy(), chiB.copy(), omega_ref=omega_ref
-    )
+    try:
+        _, _, chiA_traj, chiB_traj, _ = dyn_sur(
+            q, chiA.copy(), chiB.copy(), omega_ref=omega_ref
+        )
+    except Exception as exc:
+        raise WaveformDomainError(
+            f"gwsurrogate dynamics evolution failed for q={float(q):.4f}, "
+            f"M_total={M_total_Msun:.2f} Msun, f_ref={f_ref_Hz:.3f} Hz "
+            f"(omega_ref={omega_ref:.5f} 1/M): {exc}"
+        ) from exc
 
     params_out = np.concatenate([[float(q)], chiA_traj[0], chiB_traj[0]])
     info = {
