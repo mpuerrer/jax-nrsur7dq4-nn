@@ -619,39 +619,35 @@ def find_input_spins_gwsur(
     chiA = np.asarray(chiA_at_ref, dtype=np.float64)
     chiB = np.asarray(chiB_at_ref, dtype=np.float64)
 
+    # Passing omega_low == omega_ref makes gwsurrogate return t_low == t_ref
+    # (precessing_surrogate.py: it reuses t_ref instead of recomputing), so a
+    # single __call__ yields both the spin trajectory and the reference time.
+    # This drops the separate _get_t_from_omega call that previously recomputed
+    # t_ref via the same private routine __call__ runs internally.
     try:
-        t_ref = float(
-            dyn_sur._get_t_from_omega(omega_ref, q, chiA.copy(), chiB.copy(), 0.0, None)
+        _, _, chiA_traj, chiB_traj, t_low = dyn_sur(
+            q, chiA.copy(), chiB.copy(),
+            omega_ref=omega_ref, omega_low=omega_ref,
         )
-    except AttributeError as exc:
+    except (AttributeError, TypeError) as exc:
         raise RuntimeError(
-            "Could not call dyn_sur._get_t_from_omega. "
-            "The gwsurrogate internal API may have changed. "
-            "Obtain dyn_sur via: sur._sur_dimless.dynamics_sur"
+            "Could not evaluate the gwsurrogate dynamics surrogate. The "
+            "gwsurrogate internal API may have changed, or the wrong object "
+            "was passed. Obtain dyn_sur via: sur._sur_dimless.dynamics_sur"
         ) from exc
     except Exception as exc:
-        # gwsurrogate raises a bare Exception when omega_ref is outside the
-        # surrogate's dynamics range (e.g. "omega_ref < omega_0, too small!"
-        # for a low-total-mass system whose waveform starts above this f_ref).
-        # Re-raise as a typed domain error so callers can reject the point
-        # instead of crashing.
+        # gwsurrogate raises a bare Exception when the request is outside the
+        # surrogate's dynamics range — omega_ref below omega_0 ("too small!",
+        # for a low-total-mass system whose waveform starts above this f_ref),
+        # above omega_ref_max, or a spin magnitude > 1. Re-raise as a typed
+        # domain error so callers can reject the point instead of crashing.
         raise WaveformDomainError(
             f"gwsurrogate spin remap out of domain for q={float(q):.4f}, "
             f"M_total={M_total_Msun:.2f} Msun, f_ref={f_ref_Hz:.3f} Hz "
             f"(omega_ref={omega_ref:.5f} 1/M): {exc}"
         ) from exc
 
-    try:
-        _, _, chiA_traj, chiB_traj, _ = dyn_sur(
-            q, chiA.copy(), chiB.copy(), omega_ref=omega_ref
-        )
-    except Exception as exc:
-        raise WaveformDomainError(
-            f"gwsurrogate dynamics evolution failed for q={float(q):.4f}, "
-            f"M_total={M_total_Msun:.2f} Msun, f_ref={f_ref_Hz:.3f} Hz "
-            f"(omega_ref={omega_ref:.5f} 1/M): {exc}"
-        ) from exc
-
+    t_ref = float(t_low)
     params_out = np.concatenate([[float(q)], chiA_traj[0], chiB_traj[0]])
     info = {
         "t_ref": t_ref,
