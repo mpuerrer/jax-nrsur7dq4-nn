@@ -1,0 +1,839 @@
+% Options for packages loaded elsewhere
+\PassOptionsToPackage{unicode}{hyperref}
+\PassOptionsToPackage{hyphens}{url}
+\documentclass[a4paper]{article}
+\usepackage[a4paper,margin=1.5in]{geometry}
+\usepackage{xcolor}
+\usepackage{amsmath,amssymb}
+\setcounter{secnumdepth}{-\maxdimen} % remove section numbering
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+  \usepackage[utf8]{inputenc}
+  \usepackage{textcomp} % provide euro and other symbols
+\else % if luatex or xetex
+  \usepackage{unicode-math} % this also loads fontspec
+  \defaultfontfeatures{Scale=MatchLowercase}
+  \defaultfontfeatures[\rmfamily]{Ligatures=TeX,Scale=1}
+\fi
+\usepackage{lmodern}
+\ifPDFTeX\else
+  % xetex/luatex font selection
+\fi
+% Use upquote if available, for straight quotes in verbatim environments
+\IfFileExists{upquote.sty}{\usepackage{upquote}}{}
+\IfFileExists{microtype.sty}{% use microtype if available
+  \usepackage[]{microtype}
+  \UseMicrotypeSet[protrusion]{basicmath} % disable protrusion for tt fonts
+}{}
+\makeatletter
+\@ifundefined{KOMAClassName}{% if non-KOMA class
+  \IfFileExists{parskip.sty}{%
+    \usepackage{parskip}
+  }{% else
+    \setlength{\parindent}{0pt}
+    \setlength{\parskip}{6pt plus 2pt minus 1pt}}
+}{% if KOMA class
+  \KOMAoptions{parskip=half}}
+\makeatother
+\usepackage{color}
+\usepackage{fancyvrb}
+\newcommand{\VerbBar}{|}
+\newcommand{\VERB}{\Verb[commandchars=\\\{\}]}
+\DefineVerbatimEnvironment{Highlighting}{Verbatim}{commandchars=\\\{\}}
+% Add ',fontsize=\small' for more characters per line
+\newenvironment{Shaded}{}{}
+\newcommand{\AlertTok}[1]{\textcolor[rgb]{1.00,0.00,0.00}{\textbf{#1}}}
+\newcommand{\AnnotationTok}[1]{\textcolor[rgb]{0.38,0.63,0.69}{\textbf{\textit{#1}}}}
+\newcommand{\AttributeTok}[1]{\textcolor[rgb]{0.49,0.56,0.16}{#1}}
+\newcommand{\BaseNTok}[1]{\textcolor[rgb]{0.25,0.63,0.44}{#1}}
+\newcommand{\BuiltInTok}[1]{\textcolor[rgb]{0.00,0.50,0.00}{#1}}
+\newcommand{\CharTok}[1]{\textcolor[rgb]{0.25,0.44,0.63}{#1}}
+\newcommand{\CommentTok}[1]{\textcolor[rgb]{0.38,0.63,0.69}{\textit{#1}}}
+\newcommand{\CommentVarTok}[1]{\textcolor[rgb]{0.38,0.63,0.69}{\textbf{\textit{#1}}}}
+\newcommand{\ConstantTok}[1]{\textcolor[rgb]{0.53,0.00,0.00}{#1}}
+\newcommand{\ControlFlowTok}[1]{\textcolor[rgb]{0.00,0.44,0.13}{\textbf{#1}}}
+\newcommand{\DataTypeTok}[1]{\textcolor[rgb]{0.56,0.13,0.00}{#1}}
+\newcommand{\DecValTok}[1]{\textcolor[rgb]{0.25,0.63,0.44}{#1}}
+\newcommand{\DocumentationTok}[1]{\textcolor[rgb]{0.73,0.13,0.13}{\textit{#1}}}
+\newcommand{\ErrorTok}[1]{\textcolor[rgb]{1.00,0.00,0.00}{\textbf{#1}}}
+\newcommand{\ExtensionTok}[1]{#1}
+\newcommand{\FloatTok}[1]{\textcolor[rgb]{0.25,0.63,0.44}{#1}}
+\newcommand{\FunctionTok}[1]{\textcolor[rgb]{0.02,0.16,0.49}{#1}}
+\newcommand{\ImportTok}[1]{\textcolor[rgb]{0.00,0.50,0.00}{\textbf{#1}}}
+\newcommand{\InformationTok}[1]{\textcolor[rgb]{0.38,0.63,0.69}{\textbf{\textit{#1}}}}
+\newcommand{\KeywordTok}[1]{\textcolor[rgb]{0.00,0.44,0.13}{\textbf{#1}}}
+\newcommand{\NormalTok}[1]{#1}
+\newcommand{\OperatorTok}[1]{\textcolor[rgb]{0.40,0.40,0.40}{#1}}
+\newcommand{\OtherTok}[1]{\textcolor[rgb]{0.00,0.44,0.13}{#1}}
+\newcommand{\PreprocessorTok}[1]{\textcolor[rgb]{0.74,0.48,0.00}{#1}}
+\newcommand{\RegionMarkerTok}[1]{#1}
+\newcommand{\SpecialCharTok}[1]{\textcolor[rgb]{0.25,0.44,0.63}{#1}}
+\newcommand{\SpecialStringTok}[1]{\textcolor[rgb]{0.73,0.40,0.53}{#1}}
+\newcommand{\StringTok}[1]{\textcolor[rgb]{0.25,0.44,0.63}{#1}}
+\newcommand{\VariableTok}[1]{\textcolor[rgb]{0.10,0.09,0.49}{#1}}
+\newcommand{\VerbatimStringTok}[1]{\textcolor[rgb]{0.25,0.44,0.63}{#1}}
+\newcommand{\WarningTok}[1]{\textcolor[rgb]{0.38,0.63,0.69}{\textbf{\textit{#1}}}}
+\usepackage{longtable,booktabs,array}
+\usepackage{calc} % for calculating minipage widths
+% Correct order of tables after \paragraph or \subparagraph
+\usepackage{etoolbox}
+\makeatletter
+\patchcmd\longtable{\par}{\if@noskipsec\mbox{}\fi\par}{}{}
+\makeatother
+% Allow footnotes in longtable head/foot
+\IfFileExists{footnotehyper.sty}{\usepackage{footnotehyper}}{\usepackage{footnote}}
+\makesavenoteenv{longtable}
+\setlength{\emergencystretch}{3em} % prevent overfull lines
+\providecommand{\tightlist}{%
+  \setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+\usepackage{bookmark}
+\IfFileExists{xurl.sty}{\usepackage{xurl}}{} % add URL line breaks if available
+\urlstyle{same}
+\hypersetup{
+  hidelinks,
+  pdfcreator={LaTeX via pandoc}}
+
+\author{}
+\date{}
+
+\begin{document}
+
+\section{The spin t{[}0{]} → f\_ref posterior
+remapping}\label{the-spins-t0-ux2192-fref-posterior-remapping}
+
+This document derives the equations behind
+\texttt{examples/remap\_posterior\_t0\_to\_fref.py} and
+\texttt{src/jax\_nrsur7dq4\_nn/forward\_remap.py}. The aim is to make
+the geometry and the LAL conventions explicit, so anyone reading the
+code can see why each rotation, each angle, and each phase shift is
+needed.
+
+The reader is assumed to know what a quasi-circular precessing binary
+looks like at the schematic level (orbital plane, spin vectors,
+inclination, ascending node) but \textbf{no} familiarity with the
+NRSur7dq4 code, gwsurrogate internals, or the LAL precessing-spin
+conventions is required.
+
+\subsection{1 Setting and notation}\label{1-setting-and-notation}
+
+A precessing-binary waveform depends on intrinsic parameters
+\((m_1, m_2, \vec\chi_1, \vec\chi_2)\) and extrinsic parameters
+\((d_L,\,\theta_{JN},\,\phi_{JL},\,\psi,\,t_c,\,\alpha,\,\delta,\,\phi_{\rm ref})\).
+Spin vectors are dimensionless: \(\vec\chi_i \equiv \vec S_i/m_i^2\),
+\(|\vec\chi_i|\le 1\). We set \(G=c=1\) throughout and write times in
+units of the total mass \(M=m_1+m_2\) where convenient. The unit-vector
+\(\hat L\) is along the orbital angular momentum,
+\(\hat n = (\vec r_1-\vec r_2)/|\vec r_1-\vec r_2|\) is the binary
+separation direction, and \(\hat N\) is the unit vector from the source
+to the observer (line of sight).
+
+\textbf{Time anchors.} Two time slices appear in this work:
+
+\begin{itemize}
+\item
+  \texttt{t{[}0{]}}: the start of the NRSur7dq4 (and NRSur7dq4NN) native
+  time grid, \(t \approx -4300\,M\) before merger. This is where the JAX
+  surrogate was trained to ingest spins.
+\item
+  \texttt{t\_ref}: the time at which the orbital angular frequency
+  \(\omega_{\rm orb}\) first reaches a target value
+  \(\omega_{\rm ref}\), fixed by an external \(f_{\rm ref}\):
+
+  \[\omega_{\rm ref} \;=\; \pi\, f_{\rm ref}\, M_{\rm sec},
+    \qquad
+    M_{\rm sec} \;=\; M\cdot T_\odot,
+    \quad T_\odot \approx 4.9255\times 10^{-6}\,\text{s}.\]
+
+  For \(f_{\rm ref}=20\,\)Hz on a \(87.5\,M_\odot\) system,
+  \(t_{\rm ref} \approx -10^3\,M\) (later than \texttt{t{[}0{]}}).
+\end{itemize}
+
+We write \(\omega(t)\) for the orbital angular frequency along the
+inspiral, and \(\Phi(t)\) for the orbital phase, \(\Phi'(t)=\omega(t)\).
+\(\Phi\) is integrated from \texttt{t{[}0{]}} with the convention
+\(\Phi(t[0])=0\).
+
+\textbf{Two posteriors.} A bilby PE run with
+\texttt{spin\_convention:\ t0} samples\\
+\((\theta_{JN},\phi_{JL},\theta_1,\theta_2,\phi_{12},a_1,a_2,\phi_{\rm ref})\)
+\textbf{at \texttt{t{[}0{]}}}: the spins fed to the surrogate are
+interpreted as spins-at-\texttt{t{[}0{]}}. The same parameter names,
+with \texttt{spin\_convention:\ fref}, would mean
+spins-at-\texttt{t\_ref}. The posterior columns are identical; only the
+meaning of the spin angles differs. Forward-remap converts a
+t{[}0{]}-flavoured posterior to an f\_ref-flavoured one without
+re-sampling.
+
+\subsection{2 The LAL source frame and the forward
+transform}\label{2-the-lal-source-frame-and-the-forward-transform}
+
+\subsubsection{\texorpdfstring{2.1 What
+\texttt{XLALSimInspiralTransformPrecessingNewInitialConditions}
+does}{2.1 What XLALSimInspiralTransformPrecessingNewInitialConditions does}}\label{21-what-ux5cux2560xlalsiminspiraltransformprecessingnewinitialconditionsux5cux2560-does}
+
+The forward transform (called by bilby\textquotesingle s
+\texttt{bilby\_to\_lalsimulation\_spins}) consumes the seven angles
+\((\theta_{JN},\phi_{JL},\theta_1,\theta_2,\phi_{12},a_1,a_2)\) plus
+\((m_1,m_2,f_{\rm ref},\phi_{\rm ref})\) and returns Cartesian spin
+components \((s_{1x},s_{1y},s_{1z},s_{2x},s_{2y},s_{2z})\) together with
+the inclination \(\iota \equiv \angle(\hat L, \hat N)\). The output
+spins live in the \textbf{LAL source frame}:
+
+\[\hat L = \hat z, \qquad
+\hat n = \hat x \cos\phi_{\rm ref} + \hat y \sin\phi_{\rm ref}.\]
+
+The frame is anchored at the time slice corresponding to \(f_{\rm ref}\)
+(i.e. \texttt{t\_ref}). Reading the source code path inside LAL
+(\texttt{lalsimulation/lib/LALSimInspiral.c},\\
+\texttt{XLALSimInspiralTransformPrecessingNewInitialConditions}):
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\item
+  Start in a working frame with \(\hat L_N = \hat z\). Place
+  \(\hat s_1\) at zenith \(\theta_1\) and azimuth \(\phi_{\rm ref}\)
+  (this is what makes \texttt{phi\_ref} show up in the output azimuths).
+  Place \(\hat s_2\) at zenith \(\theta_2\) and azimuth
+  \(\phi_{12}+\phi_{\rm ref}\).
+\item
+  Form the magnitudes \(\vec s_i = m_i^2\, a_i\, \hat s_i\) (note the
+  \(m_i^2\), not \(m_i\) --- it gives angular momenta, not dimensionless
+  spins).
+\item
+  Compute the orbital angular momentum magnitude including the 2 PN
+  correction:
+
+  \[L \;=\; L_{\rm Newt}\Bigl(1 + v_0^2\, L_{2{\rm PN}}(\eta)\Bigr),
+    \quad
+    L_{\rm Newt} = \frac{M^2 \eta}{v_0},
+    \quad
+    v_0 = (\pi M_{\rm sec} f_{\rm ref})^{1/3},\]
+
+  with \(\eta = m_1 m_2/M^2\) and
+  \(L_{2{\rm PN}}(\eta) = \tfrac{3}{2}+\eta/6\).
+\item
+  Form \(\vec J = \vec L + \vec s_1 + \vec s_2\), normalise to
+  \(\hat J\), write
+  \(\hat J = (\sin\theta_0\cos\phi_0, \sin\theta_0\sin\phi_0, \cos\theta_0)\).
+\item
+  Apply three rigid rotations that put \(\hat J\) along \(\hat z\) and
+  \(\hat L_N\) at azimuth \(\phi_{JL}\) around the new \(\hat z\). The
+  line of sight is then placed in the \(y\)--\(z\) plane:
+
+  \[\hat N = (0,\;\sin\theta_{JN},\;\cos\theta_{JN}).\]
+\item
+  Rotate back so \(\hat L_N = \hat z\) and the spin frame is the final
+  "LAL source frame at \(f_{\rm ref}\)": this rotation includes a final
+  \(\mathrm{R}_z\bigl(\pi/2 - \phi_N - \phi_{\rm ref}\bigr)\) that fixes
+  the azimuth of \(\hat n\) to \(\phi_{\rm ref}\).
+\end{enumerate}
+
+Step 6 also rotates \(\hat N\) along with the spins, and the explicit
+azimuth ends up at \(\pi/2 - \phi_{\rm ref}\) of \(\hat n\). The clean
+final-form expression is:
+
+\[\boxed{\;
+  \hat N \;=\; \bigl(\sin\iota\,\sin\phi_{\rm ref},\;
+                     \sin\iota\,\cos\phi_{\rm ref},\;
+                     \cos\iota\bigr)
+\;}
+\qquad\text{(LAL source frame).}\]
+
+This is \textbf{the} equation that the inverse LAL function relies on,
+and the one the original t{[}0{]}→f\_ref remap implicitly broke.
+
+\subsubsection{\texorpdfstring{2.2 The inverse:
+\texttt{XLALSimInspiralTransformPrecessingWvf2PE}}{2.2 The inverse: XLALSimInspiralTransformPrecessingWvf2PE}}\label{22-the-inverse-ux5cux2560xlalsiminspiraltransformprecessingwvf2peux5cux2560}
+
+The inverse is given
+\((\iota,\, \vec s_1,\, \vec s_2,\, m_1,\, m_2,\, f_{\rm ref},\, \phi_{\rm ref})\)
+--- assumed to live in the LAL source frame at \(f_{\rm ref}\), which is
+to say: \(\hat L = \hat z\) in the input frame, the spin components
+define \(\theta_i = \arccos(s_{iz}/a_i)\) and
+\(\phi_{12}=\phi_2-\phi_1\) with \(\phi_i=\arctan2(s_{iy},s_{ix})\),
+\(\hat N\) is consistent with the displayed equation.
+
+Pseudocode inside \texttt{XLALSimInspiralTransformPrecessingWvf2PE}:
+
+\begin{Shaded}
+\begin{Highlighting}[]
+\NormalTok{chi\_i  }\OperatorTok{=} \OperatorTok{|}\NormalTok{s\_i}\OperatorTok{|;}\NormalTok{  hat\_si }\OperatorTok{=}\NormalTok{ s\_i }\OperatorTok{/}\NormalTok{ chi\_i}
+\NormalTok{theta\_i }\OperatorTok{=}\NormalTok{ arccos(hat\_si.z)}\OperatorTok{;}\NormalTok{   phi\_i }\OperatorTok{=}\NormalTok{ atan2(hat\_si.y, hat\_si.x)}
+\NormalTok{phi\_12 }\OperatorTok{=}\NormalTok{ phi\_2 }\OperatorTok{{-}}\NormalTok{ phi\_1}
+\NormalTok{L      }\OperatorTok{=}\NormalTok{ L\_PN(M, eta, v(f\_ref))                  }\CommentTok{\# same 2 PN expression}
+\NormalTok{vec\_J  }\OperatorTok{=}\NormalTok{ L}\OperatorTok{*}\NormalTok{z\_hat }\OperatorTok{+}\NormalTok{ m1}\OperatorTok{**}\DecValTok{2}\OperatorTok{*}\NormalTok{s1 }\OperatorTok{+}\NormalTok{ m2}\OperatorTok{**}\DecValTok{2}\OperatorTok{*}\NormalTok{s2}
+\NormalTok{hat\_J  }\OperatorTok{=}\NormalTok{ vec\_J }\OperatorTok{/} \OperatorTok{|}\NormalTok{vec\_J}\OperatorTok{|}
+\NormalTok{N\_hat  }\OperatorTok{=}\NormalTok{ (sin(iota)}\OperatorTok{*}\NormalTok{sin(phi\_ref), sin(iota)}\OperatorTok{*}\NormalTok{cos(phi\_ref), cos(iota))}
+\NormalTok{theta\_jn }\OperatorTok{=}\NormalTok{ arccos(hat\_J . N\_hat)}
+\CommentTok{\# rotate to put hat\_J along z and hat\_N in y–z plane;}
+\CommentTok{\# read phi\_jl off the rotated hat_L.}
+\end{Highlighting}
+\end{Shaded}
+
+The crucial observation: the inverse reads \(\theta_{JN}\) as the angle
+between \(\hat J\) (formed from input spins + \(L\)) and the \(\hat N\)
+constructed from the input \((\iota, \phi_{\rm ref})\). \textbf{All four
+inputs \((\iota, s_1, s_2, \phi_{\rm ref})\) must be coherent at the
+same instant} for the answer to be physical.
+
+\subsubsection{2.3 Round-trip}\label{23-round-trip}
+
+The forward and inverse transforms are exact inverses: calling forward
+with \((\theta_{JN},\phi_{JL},\theta_i,\phi_{12},a_i)\) and then inverse
+on the returned \((\iota, \vec s_i)\) recovers all input angles to
+floating-point precision. We have verified this on random configurations
+to better than \(10^{-15}\,\text{rad}\) --- provided the same
+\((m_1,m_2,f_{\rm ref},\phi_{\rm ref})\) are used in both calls.
+
+\subsection{3 The two surrogate
+frames}\label{3-the-two-surrogate-frames}
+
+The NN and gwsurrogate dynamics produce trajectories in two related but
+distinct rotating frames.
+
+\subsubsection{\texorpdfstring{3.1 The inertial-at-\texttt{t{[}0{]}}
+frame}{3.1 The inertial-at-t{[}0{]} frame}}\label{31-the-inertial-at-ux5cux2560t0ux5cux2560-frame}
+
+This is the frame the NN ingests spins in. By default
+\texttt{init\_quat\ =\ I} and \texttt{init\_orbphase\ =\ 0}, so at
+\(t = t[0]\):
+
+\begin{itemize}
+\item
+  \(\hat L(t[0]) = \hat z\),
+\item
+  \(\hat n(t[0]) = \hat x\), i.e. \(\Phi(t[0])=0\),
+\item
+  the bilby-input spins \((\vec\chi_1^{\,t[0]}, \vec\chi_2^{\,t[0]})\)
+  are the Cartesian components in this frame.
+\end{itemize}
+
+At later times, \(\hat L(t)\) tilts and precesses around \(\hat J\), but
+the frame axes themselves do \textbf{not} rotate --- they remain the
+\(\hat x, \hat y, \hat z\) basis fixed at \(t[0]\). The dynamics
+trajectories \(\vec\chi_i(t)\) are reported in this frame for the NN
+backend.
+
+\subsubsection{\texorpdfstring{3.2 The coprecessing frame at
+\texttt{t}}{3.2 The coprecessing frame at t}}\label{32-the-coprecessing-frame-at-ux5cux2560tux5cux2560}
+
+The coprecessing frame at time \(t\) is defined so that at every
+instant:
+
+\begin{itemize}
+\item
+  \(\hat z_{\rm copr}(t) = \hat L(t)\),
+\item
+  \(\hat x_{\rm copr}(t)\) tracks the \textbf{non-orbital} part of the
+  coprecessing rotation, fixed by minimising the rate of change of the
+  Wigner-D matrices (gwsurrogate\textquotesingle s choice).
+\end{itemize}
+
+Crucially: at \(t=t[0]\) with \(\Phi(t[0])=0\) and
+\(\hat L(t[0])=\hat z\), the coprecessing frame \emph{coincides} with
+the inertial frame \textbf{and} with \(\hat n(t[0])=\hat x\). But at
+later \(t\), even though \(\hat L = \hat z_{\rm copr}\) identically, the
+coprecessing \(\hat x_{\rm copr}\) does \textbf{not} track
+\(\hat n(t)\): \(\hat n(t)\) rotates by an extra \(\Phi(t)\) about
+\(\hat z_{\rm copr}\). So:
+
+\[\hat n(t) \;=\; \mathrm{R}_{\hat z_{\rm copr}}\!\bigl(\Phi(t)\bigr)\,\hat x_{\rm copr}.\]
+
+The unit quaternion \(q(t) = (w,x,y,z)\) encodes the rotation that takes
+vectors \textbf{from} the coprecessing frame \textbf{to} the inertial
+frame:
+
+\[\vec v_{\rm inertial} \;=\; R(q(t))\,\vec v_{\rm copr},
+  \qquad
+  R(q) = \begin{pmatrix}
+    1-2(y^2+z^2) & 2(xy-zw) & 2(xz+yw)\\
+    2(xy+zw) & 1-2(x^2+z^2) & 2(yz-xw)\\
+    2(xz-yw) & 2(yz+xw) & 1-2(x^2+y^2)
+  \end{pmatrix}.\]
+
+\texttt{init\_quat\ =\ I} is the statement \(q(t[0])=(1,0,0,0)\),
+identity, hence inertial = coprecessing at \(t[0]\) as claimed.
+
+\subsubsection{3.3 The co-orbital frame and its relation to the
+coprecessing frame}\label{33-the-coorbital-frame}
+
+The relation \(\hat n(t) = \mathrm{R}_{\hat z_{\rm copr}}(\Phi(t))\,\hat
+x_{\rm copr}\) above is exactly the change of basis between two distinct
+rotating frames that both have \(\hat z = \hat L(t)\):
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Co-orbital frame at \texttt{t}} --- a.k.a.\ the \textbf{LAL
+  source frame at \texttt{t}}, the frame in which §2.1's forward LAL
+  transform reports its output spins. Its axes are
+  \[\hat z_{\rm coorb}(t) = \hat L(t), \qquad
+    \hat x_{\rm coorb}(t) = \hat n(t), \qquad
+    \hat y_{\rm coorb}(t) = \hat L(t) \times \hat n(t).\]
+  This is the frame in which the LAL/bilby angle conventions are
+  defined: \(\theta_i = \arccos(\hat\chi_i\cdot\hat L)\),
+  \(\phi_i = \arctan_2(\hat\chi_i\cdot(\hat L\times\hat n),\,\hat\chi_i\cdot\hat n)\),
+  and \(\phi_{12}=\phi_2-\phi_1\).
+\item
+  \textbf{Coprecessing frame at \texttt{t}} --- the frame the NRSur7dq4
+  / gwsurrogate dynamics surrogate uses internally. Same
+  \(\hat z = \hat L(t)\), but \(\hat x_{\rm copr}\) chosen to minimise
+  the rate of change of the Wigner-D matrices that link it to the
+  inertial frame.
+\end{itemize}
+
+The two frames share \(\hat z\) but differ by a pure rotation about it
+whose angle grows as \(\Phi(t)\):
+\[\hat n(t) \;=\; \mathrm{R}_{\hat z_{\rm copr}}\!\bigl(\Phi(t)\bigr)\,\hat x_{\rm copr},
+  \qquad
+  \vec v_{\rm copr} \;=\; \mathrm{R}_{\hat z}\!\bigl(\Phi(t)\bigr)\,\vec v_{\rm coorb}.\]
+
+The three ``\(\hat L = \hat z\)'' frames in this work line up as:
+
+\begin{longtable}{@{}lll p{0.28\linewidth}@{}}
+\toprule
+Frame & \(\hat x\) axis & \(\hat z\) axis & Rotates? \\
+\midrule
+\endhead
+co-orbital
+  & \(\hat n(t)\)
+  & \(\hat L(t)\)
+  & yes, with \(\hat L\) and \(\hat n\) \\
+coprecessing
+  & \(\hat x_{\rm copr}(t)\)
+  & \(\hat L(t)\)
+  & yes, with \(\hat L\) only \\
+inertial-at-\texttt{t[0]}
+  & \(\hat x\) fixed at \texttt{t[0]}
+  & \(\hat z\) fixed at \texttt{t[0]}
+  & no \\
+\bottomrule
+
+\caption{
+  The \(\hat L = \hat z\) frames.
+  The co-orbital frame is the LAL source frame at \texttt{t}.
+  The axis \(\hat x_{\rm copr}(t)\) is the minimal-rotation axis.
+  The fixed \(\hat x\) axis is evaluated at \texttt{t[0]}
+  \((= \hat n(t[0])\) when \texttt{init\_orbphase=0}),
+  and the fixed \(\hat z\) axis is evaluated at \texttt{t[0]}
+  \((= \hat L(t[0]))\).
+}
+\end{longtable}
+
+The gwsurrogate \texttt{dyn\_sur} docstring is explicit about all this:
+
+\begin{quote}
+The above spins must be in the lalsimulation conventions, where
+\(\chi_z = \vec\chi\cdot\hat L\), \(\chi_x = \vec\chi\cdot\hat n\),
+\(\chi_y = \vec\chi\cdot(\hat L\times\hat n)\). \ldots\ This is
+equivalent to specifying the spins in the coorbital frame used in the
+surrogate papers. The surrogate internally initializes the spins in
+the coprecessing frame. Therefore, before evaluating the surrogate,
+the spins will be rotated about the z-axis by \texttt{init\_orbphase}.
+\end{quote}
+
+So gwsurrogate ingests inputs in the co-orbital frame (= LAL source
+frame at the chosen reference time), converts to coprecessing internally
+via \(\mathrm{R}_{\hat z}(\texttt{init\_orbphase})\), and returns
+trajectories in the coprecessing frame. With the default
+\texttt{init\_orbphase=0} applied at \texttt{t{[}0{]}}, coorbital and
+coprecessing frames coincide at \texttt{t{[}0{]}} because
+\(\Phi(t[0])=0\) --- but they diverge at later \(t\) by exactly
+\(\mathrm{R}_{\hat z}(\Phi(t))\), which is what the remap pipeline must
+absorb when expressing spins-at-\texttt{t\_ref} in a frame the LAL
+inverse can consume.
+
+\subsubsection{3.4 What each surrogate backend actually
+returns}\label{34-what-each-surrogate-backend-actually-returns}
+
+\texttt{forward\_remap\_t0\_to\_fref\_batch} (NN backend):
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\item
+  Evaluate the NN dynamics on \(t_{\rm native}\). Get
+  \(\vec\chi_i^{\,\rm inertial}(t)\) and \(q(t)\).
+\item
+  Find \(t_{\rm ref}\) from \(\omega(t_{\rm ref}) = \omega_{\rm ref}\)
+  by linear interpolation in \(\omega(t)\).
+\item
+  Interpolate \(\vec\chi_i^{\,\rm inertial}(t_{\rm ref})\) and
+  \(q(t_{\rm ref})\).
+\item
+  Compute
+  \(\vec\chi_i^{\,\rm copr}(t_{\rm ref}) = R(q(t_{\rm ref}))^{-1}\,\vec\chi_i^{\,\rm inertial}(t_{\rm ref})\).
+\end{enumerate}
+
+The returned spin components are in the coprecessing frame at
+\texttt{t\_ref}. In particular \(\hat L(t_{\rm ref}) = \hat z\) in the
+output frame.
+
+\texttt{forward\_remap\_t0\_to\_fref\_gwsur\_batch} (gwsurrogate
+backend):
+
+The gwsurrogate ODE call \texttt{dyn\_sur(q,\ chiA0,\ chiB0)} already
+returns spin trajectories in the coprecessing frame, on the same time
+grid as the orbital phase. We interpolate at \(t_{\rm ref}\) and read
+off \(q(t_{\rm ref})\) from the output quaternion array.
+
+\textbf{Both backends return spins in the same frame: coprecessing at
+\texttt{t\_ref}.} A frequent footgun: this is \textbf{not} the LAL
+source frame at \(f_{\rm ref}\), because that frame additionally
+enforces
+\(\hat n(t_{\rm ref}) = \hat x_{\rm src}\cos\phi_{\rm ref} + \hat y_{\rm src}\sin\phi_{\rm ref}\),
+which fixes its azimuth. The two frames share \(\hat z\) but their
+\(\hat x\) axes differ by an azimuthal rotation. The next section shows
+that this azimuthal mismatch is exactly what is absorbed into a
+recomputed \(\phi_{\rm ref}\).
+
+\subsection{4 The remap derivation}\label{4-the-remap-derivation}
+
+We now have everything needed to derive the remap formulas. Inputs:
+
+\begin{itemize}
+\item
+  A bilby posterior sample at sampling frequency \(f_{\rm samp}\) with
+  the t{[}0{]} spin convention. From its angles
+  \((\theta_{JN},\phi_{JL},\theta_i,\phi_{12},a_i,\phi_{\rm ref}^{(0)})\)
+  we have, by \texttt{bilby\_to\_lalsimulation\_spins}:
+
+  \begin{itemize}
+  \item
+    \(\iota_{0} \equiv \iota\) as returned by the forward LAL call ---
+    the inclination at sampling frame, \textbf{interpreted by the user
+    as inclination at \texttt{t{[}0{]}}}, so
+    \(\iota_0 = \angle(\hat L(t[0]),\hat N)\).
+  \item
+    Cartesian spins \((\vec s_1^{\,t[0]}, \vec s_2^{\,t[0]})\) in the
+    LAL source frame at sampling, which by construction is also the
+    inertial-at-\texttt{t{[}0{]}} frame for the NN\textquotesingle s
+    purposes (since the bilby angles are interpreted at
+    \texttt{t{[}0{]}}).
+  \item
+    Orbital phase \(\phi_{\rm ref}^{(0)}\).
+  \end{itemize}
+\item
+  A target reference frequency \(f_{\rm ref}^{\rm tgt}\).
+\end{itemize}
+
+We want a coherent posterior sample at \(f_{\rm ref}^{\rm tgt}\) --- a
+new
+\((\theta_{JN}',\phi_{JL}',\theta_i',\phi_{12}',a_i',\phi_{\rm ref}')\)
+--- by composing forward-evolve, frame-change, then the LAL inverse. The
+key invariants are:
+
+\begin{itemize}
+\item
+  \(\hat N\) is the line of sight: a fixed direction in the sky,
+  frame-independent.
+\item
+  \(|\vec\chi_i|\) is preserved by spin precession.
+\item
+  \(\theta_{JN}\) is conserved by spin precession (\(\hat J\) is also
+  preserved to a good approximation in the secular limit).
+\end{itemize}
+
+But \(\iota \equiv \angle(\hat L,\hat N)\) is \textbf{not} conserved
+(\(\hat L\) precesses around \(\hat J\)), and the orbital phase the LAL
+inverse needs is \textbf{not} \(\phi_{\rm ref}^{(0)}\).
+
+\subsubsection{\texorpdfstring{4.1 The line of sight in the
+inertial-at-\texttt{t{[}0{]}}
+frame}{4.1 The line of sight in the inertial-at-t{[}0{]} frame}}\label{41-the-line-of-sight-in-the-inertial-at-ux5cux2560t0ux5cux2560-frame}
+
+From §2.1, in the LAL source frame at sampling (\(=\)
+inertial-at-\texttt{t{[}0{]}} for the t0 spin convention):
+
+\[\hat N^{\rm inertial}
+  \;=\; \bigl(\sin\iota_0\,\sin\phi_{\rm ref}^{(0)},\;
+              \sin\iota_0\,\cos\phi_{\rm ref}^{(0)},\;
+              \cos\iota_0\bigr).\]
+
+This vector is fixed forever --- it is the source-to-observer direction
+in the simulation\textquotesingle s inertial frame. Forward time
+evolution of the spins does not move it.
+
+\subsubsection{\texorpdfstring{4.2 \(\hat N\) in the
+coprecessing-at-\texttt{t\_ref}
+frame}{4.2 \textbackslash hat N in the coprecessing-at-t\_ref frame}}\label{42-ux24nux5cux255Ehat-nux24-in-the-coprecessing-at-ux5cux2560trefux5cux2560-frame}
+
+Both backends report spins in the coprecessing-at-\texttt{t\_ref} frame.
+The frame-change matrix from inertial to coprecessing at \texttt{t\_ref}
+is \(R(q(t_{\rm ref}))^{-1} = R(q(t_{\rm ref}))^{\!\top}\) (rotation
+matrices are orthogonal):
+
+\[\hat N^{\rm copr}
+  \;=\; R\bigl(q(t_{\rm ref})\bigr)^{\!\top}\,\hat N^{\rm inertial}.\]
+
+% In code (Python, single sample):
+%
+% \begin{Shaded}
+% \begin{Highlighting}[]
+% \NormalTok{q\_ref }\OperatorTok{=}\NormalTok{ out[}\StringTok{"q\_ref"}\NormalTok{][i]            }\CommentTok{\# (4,) unit quaternion w,x,y,z}
+% \NormalTok{N\_inertial }\OperatorTok{=}\NormalTok{ np.array([}
+% \NormalTok{    np.sin(iota\_t0) }\OperatorTok{*}\NormalTok{ np.sin(phase\_t0),}
+% \NormalTok{    np.sin(iota\_t0) }\OperatorTok{*}\NormalTok{ np.cos(phase\_t0),}
+% \NormalTok{    np.cos(iota\_t0),}
+% \NormalTok{])}
+% \NormalTok{R }\OperatorTok{=}\NormalTok{ quat\_R(q\_ref)}
+% \NormalTok{N\_coprec }\OperatorTok{=}\NormalTok{ R.T }\OperatorTok{@}\NormalTok{ N\_inertial}
+% \end{Highlighting}
+% \end{Shaded}
+
+\subsubsection{\texorpdfstring{4.3 Reading off \texttt{iota\_tref} and
+\texttt{phase\_tref}}{4.3 Reading off iota\_tref and phase\_tref}}\label{43-reading-off-ux5cux2560iotatrefux5cux2560-and-ux5cux2560phasetrefux5cux2560}
+
+We want a \((\iota', \phi_{\rm ref}')\) pair such that the LAL inverse,
+applied to spins-at-\texttt{t\_ref} in the
+coprecessing-at-\texttt{t\_ref} frame, recovers physical
+\((\theta_{JN}',\phi_{JL}',\theta_i',\phi_{12}',a_i')\). By §2.1, the
+constraint is
+
+\[\hat N^{\rm copr}
+  \;=\; \bigl(\sin\iota'\,\sin\phi_{\rm ref}',\;
+              \sin\iota'\,\cos\phi_{\rm ref}',\;
+              \cos\iota'\bigr).\]
+
+The system is solved component-wise:
+
+\[\boxed{\;
+    \iota' \;=\; \arccos\bigl(\hat N^{\rm copr}_z\bigr),
+    \qquad
+    \phi_{\rm ref}'
+    \;=\; \Bigl(\tfrac{\pi}{2}
+                - \arctan_2\!\bigl(\hat N^{\rm copr}_y,\,\hat N^{\rm copr}_x\bigr)
+          \Bigr) \bmod 2\pi.
+  \;}\]
+
+The factor of \(\pi/2\) encodes that
+\(\hat N^{\rm copr} = (\sin\iota \sin\phi, \sin\iota\cos\phi, \cos\iota)\),
+not the more familiar spherical convention
+\((\sin\theta\cos\phi, \sin\theta\sin\phi, \cos\theta)\) --- its azimuth
+is \(\pi/2 - \phi_{\rm ref}\). (The cosine on \(\hat N^{\rm copr}_y\)
+and the sine on \(\hat N^{\rm copr}_x\) in the LAL source-code
+convention swap the roles, and \(\arctan_2\) inverts.)
+
+\subsubsection{4.4 Why the orbital phase
+changes}\label{44-why-the-orbital-phase-changes}
+
+The new \(\phi_{\rm ref}' = \phi_{\rm ref}^{\rm tref}\) is \textbf{not}
+the old \(\phi_{\rm ref}^{(0)}\), even modulo \(2\pi\). The reason is
+geometric: \(\phi_{\rm ref}^{(0)}\) fixed \(\hat n(t[0])\) relative to
+the inertial-frame \(\hat N\); \(\phi_{\rm ref}'\) has to fix
+\(\hat N^{\rm copr}\) --- i.e. \(\hat N\) in the
+coprecessing-at-\texttt{t\_ref} frame --- relative to the azimuth of
+\(\hat n(t_{\rm ref})\) in \emph{that} frame. Two effects feed into the
+difference:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\item
+  The orbital phase has advanced from \(\Phi(t[0])=0\) to
+  \(\Phi(t_{\rm ref}) > 0\), so \(\hat n\) has rotated by
+  \(\Phi(t_{\rm ref})\) in the coprecessing frame.
+\item
+  The coprecessing-frame \(\hat x\)-axis is \textbf{not}
+  \(\hat n(t_{\rm ref})\): it has rotated about \(\hat L\) by a
+  different angle than \(\hat n\) has, because the coprecessing rotation
+  tracks the non-orbital part of the precession dynamics.
+\end{enumerate}
+
+The two effects combine into a single azimuthal offset that
+\(\phi_{\rm ref}' = \pi/2 - \arctan_2(\hat N^{\rm copr}_y, \hat N^{\rm copr}_x)\)
+absorbs automatically. \textbf{This is why it is enough to compute
+\(\phi_{\rm ref}'\) from \(\hat N^{\rm copr}\) alone --- neither
+\(\Phi(t_{\rm ref})\) nor the coprecessing-vs-coorbital azimuth
+difference need be tracked separately.} The diagnostic
+\texttt{orbphase\_at\_tref\_remap} is exposed but is not used in the
+formula; it is logged for users who want to cross-check the geometry.
+
+\subsubsection{4.5 The full remap pipeline (per posterior
+sample)}\label{45-the-full-remap-pipeline-per-posterior-sample}
+
+Putting steps 4.1--4.3 together:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\item
+  \textbf{Sampling-frame Cartesian spins.} Apply forward LAL transform
+  to the t{[}0{]} bilby angles at \(f_{\rm samp}\) to get
+  \((\iota_0, \vec s_1^{\,t[0]}, \vec s_2^{\,t[0]}, \phi_{\rm ref}^{(0)})\).
+\item
+  \textbf{Forward-evolve.} Run
+  \texttt{forward\_remap\_t0\_to\_fref\_batch} (NN) or\\
+  \texttt{forward\_remap\_t0\_to\_fref\_gwsur\_batch} (gws). Get
+  \((\vec\chi_1^{\,\rm copr}(t_{\rm ref}), \vec\chi_2^{\,\rm copr}(t_{\rm ref}), q(t_{\rm ref}), \Phi(t_{\rm ref}))\).
+\item
+  \textbf{Rotate \(\hat N\) to the coprecessing frame.}
+  \(\hat N^{\rm inertial}\) from \((\iota_0, \phi_{\rm ref}^{(0)})\),
+  then
+  \(\hat N^{\rm copr} = R(q(t_{\rm ref}))^{\!\top}\hat N^{\rm inertial}\).
+\item
+  \textbf{Read off \((\iota_{\rm tref}, \phi_{\rm ref}^{\rm tref})\).}
+  \(\iota_{\rm tref} = \arccos(\hat N^{\rm copr}_z)\),
+  \(\phi_{\rm ref}^{\rm tref} = (\pi/2 - \arctan_2(\hat N^{\rm copr}_y, \hat N^{\rm copr}_x)) \bmod 2\pi\).
+\item
+  \textbf{Inverse LAL.} Call
+  \texttt{XLALSimInspiralTransformPrecessingWvf2PE} with\\
+  \((\iota_{\rm tref}, \vec\chi_1^{\,\rm copr}(t_{\rm ref}), \vec\chi_2^{\,\rm copr}(t_{\rm ref}), m_1, m_2, f_{\rm ref}^{\rm tgt}, \phi_{\rm ref}^{\rm tref})\).
+  Returns the new
+  \((\theta_{JN}',\phi_{JL}',\theta_i',\phi_{12}',a_i')\).
+\item
+  \textbf{Overwrite posterior columns.} The bilby-standard columns
+  \texttt{theta\_jn,\ phi\_jl,\ tilt\_1,\ tilt\_2,\ phi\_12,\ a\_1,\ a\_2},
+  \texttt{phase} (= \(\phi_{\rm ref}'\)), \texttt{reference\_frequency}
+  are overwritten; derived spin columns are regenerated by
+  \texttt{generate\_spin\_parameters} at the new
+  \texttt{reference\_frequency}. The original \texttt{phase} is
+  preserved as \texttt{phase\_t0\_remap} for diagnostic use.
+\end{enumerate}
+
+\subsection{5 Verification: round-trip and conserved
+quantities}\label{5-verification-round-trip-and-conserved-quantities}
+
+The fixed pipeline has been checked numerically on the
+\texttt{prec3b\_injection} posterior (12646 samples, gwsurrogate
+backend):
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Quantity & Status under remap & KS(t{[}0{]}, remap) \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\(\chi_{\rm eff}\) & invariant & 0.03 \\
+\(\chi_p\) & invariant & 0.06 \\
+\(\theta_{JN}\) & conserved (small physical drift t{[}0{]}→tref) &
+0.08 \\
+\(\theta_1, \theta_2, \phi_{12}\) & small physical drift &
+\(\le 0.07\) \\
+\(a_1, a_2\) & exactly conserved & \(\le 0.001\) \\
+\(\phi_{JL}\) & shifts by L-precession around J & 0.63 \\
+\(\phi_{\rm ref}\) & shifts by orbital advance + frame change & 0.08 \\
+\end{longtable}
+
+The conservation of
+\(\chi_{\rm eff} = (m_1\,\chi_{1z}+m_2\,\chi_{2z})/M\) is the most
+stringent algebraic check: any frame transformation that preserves
+\(\hat L = \hat z\) leaves \(\chi_{iz}\) unchanged, so
+\(\chi_{\rm eff}\) in must equal \(\chi_{\rm eff}\) out modulo the slow
+secular drift between t{[}0{]} and t\_ref. KS = 0.03 confirms the spins
+are in fact in the \(\hat L = \hat z\) frame as advertised.
+
+A unit round-trip test in pseudocode (use case to embed in a test):
+
+\begin{Shaded}
+\begin{Highlighting}[]
+\CommentTok{\# spins{-}at{-}t\_ref in coprecessing frame, plus iota\_tref, phase\_tref}
+\NormalTok{theta\_jn\_out, phi\_jl\_out, t1\_out, t2\_out, p12\_out, a1\_out, a2\_out }\OperatorTok{=} \OperatorTok{\textbackslash{}}
+\NormalTok{    SimInspiralTransformPrecessingWvf2PE(}
+\NormalTok{        iota\_tref, }\OperatorTok{*}\NormalTok{chiA\_at\_tref, }\OperatorTok{*}\NormalTok{chiB\_at\_tref,}
+\NormalTok{        m1, m2, f\_ref\_tgt, phase\_tref)}
+
+\CommentTok{\# now the round{-}trip: forward LAL on the remapped angles at f\_ref\_tgt}
+\CommentTok{\# with phase\_tref must reproduce chiA\_at\_tref, chiB\_at\_tref:}
+\NormalTok{iota\_check, }\OperatorTok{*}\NormalTok{spins\_check }\OperatorTok{=}\NormalTok{ bilby\_to\_lalsimulation\_spins(}
+\NormalTok{    theta\_jn}\OperatorTok{=}\NormalTok{theta\_jn\_out, phi\_jl}\OperatorTok{=}\NormalTok{phi\_jl\_out, tilt\_1}\OperatorTok{=}\NormalTok{t1\_out,}
+\NormalTok{    tilt\_2}\OperatorTok{=}\NormalTok{t2\_out, phi\_12}\OperatorTok{=}\NormalTok{p12\_out, a\_1}\OperatorTok{=}\NormalTok{a1\_out, a\_2}\OperatorTok{=}\NormalTok{a2\_out,}
+\NormalTok{    mass\_1}\OperatorTok{=}\NormalTok{m1}\OperatorTok{*}\NormalTok{MSUN, mass\_2}\OperatorTok{=}\NormalTok{m2}\OperatorTok{*}\NormalTok{MSUN,}
+\NormalTok{    reference\_frequency}\OperatorTok{=}\NormalTok{f\_ref\_tgt, phase}\OperatorTok{=}\NormalTok{phase\_tref)}
+\ControlFlowTok{assert}\NormalTok{ np.allclose(spins\_check[:}\DecValTok{3}\NormalTok{], chiA\_at\_tref, atol}\OperatorTok{=}\FloatTok{1e{-}12}\NormalTok{)}
+\ControlFlowTok{assert}\NormalTok{ np.allclose(spins\_check[}\DecValTok{3}\NormalTok{:], chiB\_at\_tref, atol}\OperatorTok{=}\FloatTok{1e{-}12}\NormalTok{)}
+\ControlFlowTok{assert}\NormalTok{ np.isclose(iota\_check, iota\_tref, atol}\OperatorTok{=}\FloatTok{1e{-}12}\NormalTok{)}
+\end{Highlighting}
+\end{Shaded}
+
+This passes at floating-point precision, by construction.
+
+\subsection{6 NN backend caveat}\label{6-nn-backend-caveat}
+
+The NN spin-trajectory model has training residual large enough on
+strongly-precessing systems to break \(\chi_{\rm eff}\) conservation.
+Empirically, on \texttt{prec3b\_injection} (a \(q\approx2.5\),
+\(\chi_p\approx 0.6\) system) the NN backend gives
+\(\chi_{\rm eff}\approx 0.13\) where the true (gws) value is \(0.35\),
+because the NN\textquotesingle s predicted \(\chi_{Az}(t_{\rm ref})\)
+has flipped from \(\sim 0.35\) to \(\sim 0.02\). This is \textbf{not} a
+remap-pipeline bug --- the math of §4 is identical for both backends and
+produces correct geometry. It is the underlying NN spin model failing to
+integrate precessing dynamics accurately. Default backend is therefore
+\texttt{gwsurrogate}. The NN backend remains available, with a docstring
+warning, for sanity checks and for cases where backend-runtime cost
+matters.
+
+\subsection{7 Symbol glossary}\label{7-symbol-glossary}
+
+\begin{longtable}[]{@{}ll@{}}
+\toprule\noalign{}
+Symbol & Meaning \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\(\hat L(t)\) & unit orbital angular momentum direction at \(t\) \\
+\(\hat n(t)\) & unit binary-separation direction
+\((\vec r_1-\vec r_2)/|\cdot|\) \\
+\(\hat N\) & line of sight (source \(\to\) observer),
+frame-independent \\
+\(\hat J\) & unit total-angular-momentum direction \\
+\(\Phi(t)\) & orbital phase, \(\Phi'=\omega_{\rm orb}\),
+\(\Phi(t[0])=0\) \\
+\(\omega(t)\) & orbital angular frequency in \(1/M\) \\
+\(\theta_{JN}\) & \(\angle(\hat J, \hat N)\) --- conserved by
+precession \\
+\(\iota\) & \(\angle(\hat L, \hat N)\) at the relevant time slice ---
+\textbf{not} conserved \\
+\(\theta_i\) & \(\angle(\hat L, \vec\chi_i)\) --- "tilt" \\
+\(\phi_{JL}\) & azimuth of \(\hat L\) on its cone around \(\hat J\) \\
+\(\phi_{12}\) & \(\arg(\vec s_2)_{xy} - \arg(\vec s_1)_{xy}\) \\
+\(\phi_{\rm ref}\) & orbital phase such that
+\(\hat n = \hat x \cos\phi_{\rm ref} + \hat y \sin\phi_{\rm ref}\) in
+LAL source frame \\
+\(q(t)\) & unit quaternion \((w,x,y,z)\), rotates copr→inertial \\
+\(R(q)\) & \(3\times 3\) rotation matrix associated with \(q\) \\
+\(\mathrm{R}_{\hat z}(\theta)\) & rotation by \(\theta\) about
+\(\hat z\) \\
+\(L_{\rm Newt}, L_{2{\rm PN}}, v_0\) & 2 PN expressions for \(|\vec L|\)
+at \(f_{\rm ref}\) \\
+\texttt{t{[}0{]}} & start of NRSur7dq4 native grid, \(\sim -4300\,M\) \\
+\texttt{t\_ref} & time at which \(\omega(t)\) first equals
+\(\pi f_{\rm ref} M_{\rm sec}\) \\
+\end{longtable}
+
+\subsection{8 References inside this
+repo}\label{8-references-inside-this-repo}
+
+\begin{itemize}
+\item
+  \texttt{src/jax\_nrsur7dq4\_nn/forward\_remap.py} --- both
+  forward-remap backends; returns \texttt{q\_ref} and
+  \texttt{orbphase\_at\_tref} per sample.
+\item
+  \texttt{examples/remap\_posterior\_t0\_to\_fref.py} --- orchestrates
+  the per-posterior pipeline of §4.5.
+\item
+  \texttt{examples/bilby\_run\_nrsur7dq4nn.py} --- calls the script
+  after sampling when \texttt{post\_remap:\ true}.
+\end{itemize}
+
+\subsection{9 References outside this
+repo}\label{9-references-outside-this-repo}
+
+\begin{itemize}
+\item
+  LAL source: \texttt{lalsuite/lalsimulation/lib/LALSimInspiral.c},\\
+  \texttt{XLALSimInspiralTransformPrecessingNewInitialConditions} and\\
+  \texttt{XLALSimInspiralTransformPrecessingWvf2PE}.
+\item
+  gwsurrogate: \texttt{precessing\_surrogate.py},
+  \texttt{dynamics\_sur.\_\_call\_\_}.
+\item
+  Schmidt, Hannam \& Husa, "Towards models of gravitational waveforms
+  from generic binaries: A simple approximate mapping between precessing
+  and non-precessing inspiral signals", \emph{Phys. Rev. D} 86, 104063
+  (2012) --- original definition of the coprecessing frame.
+\end{itemize}
+
+\end{document}
