@@ -22,16 +22,24 @@ Posterior columns
 -----------------
 The standard bilby spin/orientation columns are **overwritten** with their
 values at f_ref:
-    a_1, a_2, tilt_1, tilt_2, phi_12, phi_jl, theta_jn,
+    a_1, a_2, tilt_1, tilt_2, phi_12, phi_jl, theta_jn, phase,
     spin_1x, spin_1y, spin_1z, spin_2x, spin_2y, spin_2z,
     iota, cos_tilt_1, cos_tilt_2, chi_1_in_plane, chi_2_in_plane,
     chi_eff, chi_p, phi_1, phi_2, reference_frequency
-(derived columns are regenerated via ``generate_all_bbh_parameters``).
+(derived columns are regenerated via ``generate_spin_parameters``.)
+
+Note that ``phase`` itself is remapped: phase_tref is the orbital phase
+that makes ``(iota_tref, spins_at_tref, phase_tref)`` mutually consistent
+in the LAL source frame at the new f_ref.  The original sampling-frame
+phase is preserved in the diagnostic column ``phase_t0_remap``.
 
 Diagnostic columns are added with a ``_remap`` suffix:
-    t_ref_M_remap   — t_ref in units of M (gwsurrogate convention).
-    omega_ref_remap — π · f_ref · M_sec (orbital ω at t_ref, sanity).
-    in_range_remap  — bool; False if f_ref past safe inspiral region.
+    t_ref_M_remap        — t_ref in units of M (gwsurrogate convention).
+    omega_ref_remap      — π · f_ref · M_sec (orbital ω at t_ref, sanity).
+    orbphase_at_tref_remap — orbital phase accumulated from t[0] to t_ref.
+    iota_tref_remap      — inclination ∠(L̂(t_ref), N̂) used by Wvf2PE.
+    phase_t0_remap       — original (sampling-frame) phase, for reference.
+    in_range_remap       — bool; False if f_ref past safe inspiral region.
 
 Out-of-range samples are kept in the output but flagged via
 ``in_range_remap``; downstream analyses should filter on that column.
@@ -68,16 +76,33 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output path.  Default: <input_stem>_remapped_fref<N>Hz<ext>.",
     )
     p.add_argument(
-        "--remap-backend", choices=["nn", "gwsurrogate"], default="nn",
-        help="Forward-remap backend.  ``nn`` (default) uses the JAX NN's "
-             "predicted spin/quaternion trajectory and is fast (vmap'd, "
-             "seconds for a 10^4-sample posterior).  ``gwsurrogate`` integrates "
+        "--remap-backend", choices=["nn", "gwsurrogate"], default="gwsurrogate",
+        help="Forward-remap backend.  ``gwsurrogate`` (default) integrates "
              "the actual NRSur7dq4 spin ODE on CPU per sample (minutes for "
-             "10^4 samples) — slower but exact w.r.t. the surrogate's "
-             "dynamics, so prefer it when the NN's spin model is the "
-             "suspected dominant error source (strongly precessing systems).",
+             "10^4 samples) and is exact w.r.t. the surrogate's dynamics; "
+             "this is the trustworthy path.  ``nn`` uses the JAX NN's "
+             "predicted spin trajectory and is fast (vmap'd, seconds for "
+             "10^4 samples), but on strongly-precessing configurations the "
+             "NN's spin-evolution training residual can be O(50%%) of the "
+             "z-component, badly violating chi_eff conservation.  Prefer "
+             "``gwsurrogate`` whenever you are not constrained on time.",
     )
     return p
+
+
+def _quat_R(q):
+    """Return the 3x3 rotation matrix for the unit quaternion q = (w, x, y, z).
+
+    Uses the convention ``v_inertial = R(q) v_coprecessing``, matching the NN
+    surrogate's quaternion output and gwsurrogate's ``init_quat=I`` convention.
+    """
+    import numpy as _np
+    w, x, y, z = q
+    return _np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
 
 
 def _cartesian_to_bilby_angles_row(
@@ -85,17 +110,15 @@ def _cartesian_to_bilby_angles_row(
 ):
     """Single-row inverse of bilby_to_lalsimulation_spins.
 
-    Wraps ``lalsimulation.SimInspiralTransformPrecessingWvf2PE`` (the LAL
-    inverse function used by bilby internally).  Returns
+    Wraps ``lalsimulation.SimInspiralTransformPrecessingWvf2PE``.  Returns
     ``(theta_jn, phi_jl, tilt_1, tilt_2, phi_12, a_1, a_2)``.
 
-    ``incl`` is the inclination (L-N angle) at f_ref.  We approximate it
-    with the iota returned by ``bilby_to_lalsimulation_spins`` at the
-    sampling reference frequency; for precessing systems with significant
-    L precession between t[0] and t_ref(f_ref) this is an approximation
-    (theta_jn is conserved exactly; iota is not).  The returned bilby
-    angles are correct in their L-aligned-at-t_ref interpretation as long
-    as that approximation is acceptable.
+    The inverse expects ``(incl, s1, s2, phase)`` to be mutually consistent
+    at ``f_ref_Hz`` — i.e. ``incl`` is the L̂(t_ref)-N̂ angle, the spins are
+    in the ``L̂(t_ref) = ẑ`` frame, and ``phase`` is the orbital phase such
+    that ``N̂ = (sin incl · sin phase, sin incl · cos phase, cos incl)``
+    in that same spin frame.  The caller (``main``) builds these from
+    ``q_ref`` and ``orbphase_at_tref`` returned by the forward remap.
     """
     import lalsimulation as lalsim
     out = lalsim.SimInspiralTransformPrecessingWvf2PE(
@@ -206,8 +229,10 @@ def main() -> int:
         out = forward_remap_t0_to_fref_gwsur_batch(
             dyn_sur, params, M_total, f_ref_Hz=args.f_ref_hz, progress=True,
         )
-    chiA = out["chiA_at_fref"]   # (N, 3) inertial-at-t_ref
+    chiA = out["chiA_at_fref"]   # (N, 3) coprecessing-at-t_ref (L̂(t_ref) = ẑ)
     chiB = out["chiB_at_fref"]
+    q_ref = np.asarray(out["q_ref"])                     # (N, 4)
+    orbphase_at_tref = np.asarray(out["orbphase_at_tref"])  # (N,)
     in_range = np.asarray(out["in_range"]).astype(bool)
     n_oor = int(np.sum(~in_range))
     if n_oor:
@@ -215,7 +240,41 @@ def main() -> int:
               "inspiral range (flagged in_range_remap=False)",
               file=sys.stderr)
 
-    # ── Step 3: inverse to bilby angles at f_ref ───────────────────────
+    # ── Step 3: build (iota_tref, phase_tref) consistent at t_ref ──────
+    #
+    # The Wvf2PE inverse requires (incl, spins, phase) all defined at the
+    # same instant.  At sampling time we have (iota_t0, spins_at_t0, phase_t0)
+    # — consistent at t[0].  After forward integration we have spins_at_tref
+    # in the L̂(t_ref)=ẑ frame, but iota and phase are NOT conserved between
+    # t[0] and t_ref under precession.  Rebuild them from the conserved N̂.
+    #
+    # In the LAL source frame at sampling time, line of sight is
+    #     N̂ = (sin iota_t0 · sin phase_t0,
+    #           sin iota_t0 · cos phase_t0,
+    #           cos iota_t0)
+    # in inertial-at-t[0] coordinates.  Rotating into the spin-output frame
+    # (coprecessing-at-t_ref) via q_ref⁻¹ gives N̂ there; iota_tref reads off
+    # its z-component, and phase_tref is determined by the LAL convention
+    # N̂ = (sin iota · sin phase, sin iota · cos phase, cos iota).
+    print("Computing iota_tref, phase_tref from q_ref and N̂ ...", file=sys.stderr)
+    sin_t0 = np.sin(iotas)
+    cos_t0 = np.cos(iotas)
+    phase_arr = posterior["phase"].to_numpy()
+    sin_p0 = np.sin(phase_arr)
+    cos_p0 = np.cos(phase_arr)
+    N_inertial = np.stack([sin_t0 * sin_p0, sin_t0 * cos_p0, cos_t0], axis=1)  # (N, 3)
+    iota_tref = np.full(n_samples, np.nan)
+    phase_tref = np.full(n_samples, np.nan)
+    for i in range(n_samples):
+        if not in_range[i] or not np.all(np.isfinite(q_ref[i])):
+            continue
+        N_coprec = _quat_R(q_ref[i]).T @ N_inertial[i]
+        iota_tref[i] = float(np.arccos(np.clip(N_coprec[2], -1.0, 1.0)))
+        phase_tref[i] = float((0.5 * np.pi
+                               - np.arctan2(N_coprec[1], N_coprec[0]))
+                              % (2.0 * np.pi))
+
+    # ── Step 4: inverse to bilby angles at f_ref ───────────────────────
     print("Inverting to bilby angles at f_ref ...", file=sys.stderr)
     a_1_f = np.empty(n_samples)
     a_2_f = np.empty(n_samples)
@@ -224,15 +283,19 @@ def main() -> int:
     phi_12_f = np.empty(n_samples)
     phi_jl_f = np.empty(n_samples)
     theta_jn_f = np.empty(n_samples)
-    phase_arr = posterior["phase"].to_numpy()
     for i in range(n_samples):
+        if not in_range[i] or not np.isfinite(iota_tref[i]):
+            a_1_f[i] = a_2_f[i] = tilt_1_f[i] = tilt_2_f[i] = np.nan
+            phi_12_f[i] = phi_jl_f[i] = theta_jn_f[i] = np.nan
+            in_range[i] = False
+            continue
         try:
             theta_jn_f[i], phi_jl_f[i], tilt_1_f[i], tilt_2_f[i], \
                 phi_12_f[i], a_1_f[i], a_2_f[i] = (
                     _cartesian_to_bilby_angles_row(
-                        iotas[i], chiA[i], chiB[i],
+                        iota_tref[i], chiA[i], chiB[i],
                         mass_1[i], mass_2[i],
-                        args.f_ref_hz, phase_arr[i],
+                        args.f_ref_hz, phase_tref[i],
                     )
                 )
         except Exception:
@@ -242,7 +305,12 @@ def main() -> int:
             phi_12_f[i] = phi_jl_f[i] = theta_jn_f[i] = np.nan
             in_range[i] = False
 
-    # ── Step 4: overwrite standard bilby columns with remapped values ──
+    # ── Step 5: overwrite standard bilby columns with remapped values ──
+    # Note: ``phase`` is overwritten with phase_tref because the orbital
+    # phase that anchors N̂ in the spin frame at t_ref differs from the
+    # phase at t[0] by the accumulated orbphase between the two instants.
+    # Keeping the t[0] phase would feed the inverse Wvf2PE an inconsistent
+    # (incl, spins, phase) triple and corrupt theta_jn / phi_jl reconstruction.
     posterior["a_1"] = a_1_f
     posterior["a_2"] = a_2_f
     posterior["tilt_1"] = tilt_1_f
@@ -250,6 +318,7 @@ def main() -> int:
     posterior["phi_12"] = phi_12_f
     posterior["phi_jl"] = phi_jl_f
     posterior["theta_jn"] = theta_jn_f
+    posterior["phase"] = phase_tref
     posterior["reference_frequency"] = float(args.f_ref_hz)
 
     # Drop derived spin columns so generate_all_bbh_parameters re-derives
@@ -271,6 +340,9 @@ def main() -> int:
     # bilby column reusing these names).
     posterior["t_ref_M_remap"] = np.asarray(out["t_ref_M"])
     posterior["omega_ref_remap"] = np.asarray(out["omega_at_fref"])
+    posterior["orbphase_at_tref_remap"] = orbphase_at_tref
+    posterior["iota_tref_remap"] = iota_tref
+    posterior["phase_t0_remap"] = phase_arr  # original phase at sampling f_ref
     posterior["in_range_remap"] = in_range
 
     # ── Step 5: regenerate bilby-derived spin columns at f_ref ─────────
@@ -290,17 +362,20 @@ def main() -> int:
         result.meta_data = {}
     if args.remap_backend == "nn":
         method_str = (
-            "NN forward integration of (chiA, chiB, quat) trajectories, "
-            "frame-rotated by q(t_ref)^-1 into inertial-at-t_ref "
-            "(gwsurrogate f_ref convention)"
+            "NN forward integration of (chiA, chiB, quat) trajectories; "
+            "spins rotated by q(t_ref)^-1 into coprecessing-at-t_ref "
+            "(L̂(t_ref) = ẑ).  iota_tref and phase_tref derived from N̂ "
+            "rotated into the same frame, ensuring (incl, spins, phase) "
+            "are mutually consistent at t_ref for the Wvf2PE inverse."
         )
     else:
         method_str = (
             "gwsurrogate dynamics-surrogate ODE (CPU per sample): forward-"
             "integrate from t_native[0] with init_orbphase=0, init_quat=I; "
-            "find t_ref by inverting d(orbphase)/dt = pi*f_ref*M_sec; report "
-            "chiA(t_ref), chiB(t_ref) in the LAL-source-at-t_ref frame "
-            "(gwsurrogate f_ref convention)"
+            "spins reported in coprecessing-at-t_ref (L̂(t_ref) = ẑ).  "
+            "iota_tref and phase_tref derived from N̂ rotated into the "
+            "same frame using q_ref, so (incl, spins, phase) are mutually "
+            "consistent at t_ref for the Wvf2PE inverse."
         )
     result.meta_data["spin_remap"] = {
         "remapped_to_fref_Hz": float(args.f_ref_hz),
@@ -308,10 +383,12 @@ def main() -> int:
         "original_convention": "spins-at-t[0] (NRSur7dq4 native t_native[0])",
         "remap_backend": args.remap_backend,
         "method": method_str,
-        "iota_approximation": "inclination at f_ref approximated by iota at "
-                              "sampling_fref_Hz when feeding the LAL inverse "
-                              "transform; theta_jn is exact, iota is "
-                              "approximate when sampling_fref != remap fref",
+        "phase_overwritten": (
+            "the ``phase`` column is overwritten with phase_tref (orbital "
+            "phase such that N̂ has azimuth pi/2 - phase in the spin frame "
+            "at t_ref).  The original sampling-frame phase is preserved in "
+            "``phase_t0_remap``."
+        ),
         "n_out_of_range": int(n_oor),
         "remapped_at_utc": datetime.datetime.now(datetime.timezone.utc)
                                                   .isoformat(),

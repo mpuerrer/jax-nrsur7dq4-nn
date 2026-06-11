@@ -117,9 +117,10 @@ def _rotate_vec_by_quat_inv(q: Array, v: Array) -> Array:
     For unit quaternion ``q = (w, x, y, z)``, the rotation by ``q⁻¹`` of
     a vector ``v`` is ``q⁻¹ ⊗ (0, v) ⊗ q`` evaluated as a vector.
 
-    This is the frame change that takes a vector expressed in
-    inertial-at-t[0] coordinates to inertial-at-t_ref coordinates, matching
-    the convention used inside :func:`model._shift_quat_to_tref`.
+    With the surrogate's quaternion convention (``q(t)`` rotates a vector
+    from coprecessing-at-t to inertial-at-t[0]), passing ``q = q(t_ref)``
+    here takes a vector from inertial-at-t[0] coordinates to
+    coprecessing-at-t_ref — i.e. the frame in which ``L̂(t_ref) = ẑ``.
     """
     # Inverse of unit quaternion = conjugate.
     qi = jnp.array([q[0], -q[1], -q[2], -q[3]])
@@ -155,6 +156,7 @@ def _forward_remap_one(
     chiB_traj = dyn["chiB"]   # (3, T)
     omega = dyn["omega"]      # (T,)
     t_native = dyn["t_native"]  # (T,)
+    orbphase_traj = dyn["orbphase"]  # (T,) — anchored at orbphase(t_native[0]) = 0
 
     # Quaternion is not in get_dynamics; evaluate the same MLP path as in
     # model.__call__.
@@ -173,12 +175,21 @@ def _forward_remap_one(
     omega_ref = jnp.pi * jnp.float64(f_ref_Hz) * M_total_sec
     t_ref = _omega_to_tref_linear_jax(t_native, omega, omega_ref)
 
-    # 3. Interpolate spins and quaternion at t_ref.
+    # 3. Interpolate spins, quaternion, and orbphase at t_ref.
     chiA_at_ref_t0frame = _vec_at(chiA_traj, t_native, t_ref)
     chiB_at_ref_t0frame = _vec_at(chiB_traj, t_native, t_ref)
     q_ref = _quat_at(quat_traj, t_native, t_ref)
+    orbphase_at_tref = jnp.interp(
+        t_ref.astype(jnp.float64),
+        t_native.astype(jnp.float64),
+        orbphase_traj.astype(jnp.float64),
+    )
 
-    # 4. Frame change: inertial-at-t[0] → inertial-at-t_ref.
+    # 4. Frame change to coprecessing-at-t_ref (== "L̂(t_ref)=ẑ, n̂_copr(t_ref)=x̂"
+    # frame).  q(t) rotates vectors from coprecessing-at-t to inertial-at-t[0],
+    # so q(t_ref)⁻¹ takes vectors from inertial-at-t[0] to coprecessing-at-t_ref.
+    # This is the frame the gwsurrogate-backend output uses, and the frame
+    # SimInspiralTransformPrecessingWvf2PE consumes.
     chiA_at_ref = _rotate_vec_by_quat_inv(q_ref, chiA_at_ref_t0frame)
     chiB_at_ref = _rotate_vec_by_quat_inv(q_ref, chiB_at_ref_t0frame)
 
@@ -189,6 +200,7 @@ def _forward_remap_one(
         "omega_at_fref": omega_ref,
         "omega_min": omega[0].astype(jnp.float64),
         "q_ref": q_ref,
+        "orbphase_at_tref": orbphase_at_tref,
     }
 
 
@@ -220,10 +232,22 @@ def forward_remap_t0_to_fref_batch(
     Returns
     -------
     dict with numpy arrays:
-      ``chiA_at_fref``    (N, 3) — body-A spin in inertial-at-t_ref frame.
-      ``chiB_at_fref``    (N, 3) — body-B spin in inertial-at-t_ref frame.
+      ``chiA_at_fref``    (N, 3) — body-A spin in coprecessing-at-t_ref frame
+                                  (L̂(t_ref) = ẑ); the frame
+                                  ``SimInspiralTransformPrecessingWvf2PE``
+                                  consumes for inverse PE conversion.
+      ``chiB_at_fref``    (N, 3) — body-B spin in the same frame.
       ``t_ref_M``         (N,)   — reference time in units of M.
       ``omega_at_fref``   (N,)   — π · f_ref_Hz · M_sec (sanity).
+      ``q_ref``           (N, 4) — unit quaternion ``q(t_ref) = (w,x,y,z)``,
+                                  rotating coprecessing-at-t_ref vectors to
+                                  inertial-at-t[0]; needed by callers to
+                                  rotate N̂ from inertial-at-t[0] into the
+                                  frame where the spin output lives.
+      ``orbphase_at_tref`` (N,)  — orbital phase in radians at t_ref,
+                                  anchored at orbphase(t_native[0]) = 0;
+                                  used by callers to advance the
+                                  ``phase`` posterior from t[0] to t_ref.
       ``in_range``        (N,)   bool — False if omega_ref fell outside
                                   ``[omega(t_native[0]), omega_max_safe]``;
                                   the result is then a clamped boundary
@@ -277,6 +301,8 @@ def forward_remap_t0_to_fref_batch(
     t_ref_np = np.asarray(out["t_ref_M"])
     omega_np = np.asarray(out["omega_at_fref"])
     omega_min_np = np.asarray(out["omega_min"])
+    q_ref_np = np.asarray(out["q_ref"])
+    orbphase_at_tref_np = np.asarray(out["orbphase_at_tref"])
 
     # Per-sample lower bound: the NN's omega(t) starts at omega_min, so
     # f_ref values below this correspond to times before t_native[0].
@@ -290,6 +316,8 @@ def forward_remap_t0_to_fref_batch(
         "chiB_at_fref": chiB_np,
         "t_ref_M": t_ref_np,
         "omega_at_fref": omega_np,
+        "q_ref": q_ref_np,
+        "orbphase_at_tref": orbphase_at_tref_np,
         "in_range": in_range,
     }
 
@@ -349,7 +377,17 @@ def forward_remap_t0_to_fref_gwsur_batch(
     -------
     dict with the same keys as :func:`forward_remap_t0_to_fref_batch`:
       ``chiA_at_fref``, ``chiB_at_fref``, ``t_ref_M``, ``omega_at_fref``,
-      ``in_range``.
+      ``q_ref``, ``orbphase_at_tref``, ``in_range``.
+
+    Spins ``chiA_at_fref``, ``chiB_at_fref`` are in the coprecessing-at-t_ref
+    frame (L̂(t_ref) = ẑ, x̂_copr at t_ref).  Note: this is NOT yet the "L̂=ẑ,
+    n̂=x̂" frame consumed by ``SimInspiralTransformPrecessingWvf2PE`` — the two
+    differ by a rotation about ẑ of ``orbphase_at_tref`` because
+    ``init_orbphase=0`` is applied at t[0], not t_ref.  Callers that want the
+    Wvf2PE-input frame must either rotate the spins by ``Rz(orbphase_at_tref)``
+    themselves or use ``q_ref`` and ``orbphase_at_tref`` to compute a consistent
+    ``(iota_tref, phase_tref)`` for the Wvf2PE call (see
+    :file:`examples/remap_posterior_t0_to_fref.py`).
     """
     params = np.asarray(params, dtype=np.float64)
     M_total_Msun = np.asarray(M_total_Msun, dtype=np.float64)
@@ -372,12 +410,17 @@ def forward_remap_t0_to_fref_gwsur_batch(
     chiB_out = np.full((n, 3), np.nan, dtype=np.float64)
     t_ref_arr = np.full(n, np.nan, dtype=np.float64)
     omega_at_fref = np.empty(n, dtype=np.float64)
+    q_ref_out = np.full((n, 4), np.nan, dtype=np.float64)
+    orbphase_at_tref_out = np.full(n, np.nan, dtype=np.float64)
     in_range = np.zeros(n, dtype=bool)
 
     M_sec = M_total_Msun * _MTSUN_SI
     omega_ref_per_sample = float(np.pi) * float(f_ref_Hz) * M_sec
     omega_at_fref[:] = omega_ref_per_sample
 
+    # gwsurrogate's quaternion grid is the same length as orbphase / chiA_copr
+    # (L - 3) but spans the full inertial trajectory (column 0 at t[0] is the
+    # identity quaternion by virtue of ``init_quat=I``).
     print_step = max(1, n // 20) if progress else n + 1
 
     for i in range(n):
@@ -386,11 +429,13 @@ def forward_remap_t0_to_fref_gwsur_batch(
         chiB_t0 = np.asarray(params[i, 4:7], dtype=np.float64)
         omega_ref = float(omega_ref_per_sample[i])
 
-        # Forward integrate from t_native[0].  Default init_orbphase=0 makes
-        # the LAL-source frame at t[0] coincide with the coprecessing frame
-        # at t[0], so chiA_t0 enters the ODE in the correct frame.
+        # Forward integrate from t_native[0].  Default init_orbphase=0 (applied
+        # at t[0]) makes the LAL source frame at t[0] coincide with the
+        # coprecessing frame at t[0], so chiA_t0 enters the ODE in the correct
+        # frame.  At later t the coprecessing frame's x-axis NO LONGER aligns
+        # with n̂(t); the two differ by a rotation about ẑ of ``orbphase(t)``.
         try:
-            _, orbphase, chiA_copr, chiB_copr, _ = dyn_sur(
+            quat_traj, orbphase, chiA_copr, chiB_copr, _ = dyn_sur(
                 q_i, chiA_t0.copy(), chiB_t0.copy()
             )
         except Exception:
@@ -417,15 +462,24 @@ def forward_remap_t0_to_fref_gwsur_batch(
         t_ref = float(t0g + frac * (t1g - t0g))
         t_ref_arr[i] = t_ref
 
-        # Despite the docstring naming, gwsurrogate's chiA_copr is — empirically
-        # — the LAL-source-frame components at each time (z along L̂(t), x along
-        # n̂(t)).  Verified by the inversion test: forward-integrating from a
-        # ``find_input_spins_gwsur`` output and reading chiA_copr at t_ref
-        # recovers the original input chiA_at_fref to integration tolerance,
-        # whereas applying any rotate_z by orbphase introduces large errors.
-        # So just interpolate at t_ref and return the value directly.
+        # Spins are in the coprecessing frame at t_ref (L̂(t_ref) = ẑ, x̂_copr at
+        # t_ref).  Callers that want the Wvf2PE input frame ("L̂=ẑ, n̂=x̂") need
+        # ``orbphase_at_tref`` to either rotate the spins or to recompute a
+        # consistent ``(iota_tref, phase_tref)`` pair from N̂ in this frame.
         chiA_out[i] = [np.interp(t_ref, t_traj, chiA_copr[:, k]) for k in range(3)]
         chiB_out[i] = [np.interp(t_ref, t_traj, chiB_copr[:, k]) for k in range(3)]
+        # Quaternion is on dyn_sur.t (length L); interpolate component-wise on
+        # t_traj instead.  The trajectory length matches because gwsurrogate
+        # subsamples the AB4 startup nodes for both quat and chiA_copr in the
+        # same way.
+        quat_traj_arr = np.asarray(quat_traj, dtype=np.float64)
+        # Norm-preserving linear interpolation per component, then re-normalise.
+        q_at_ref = np.array([
+            np.interp(t_ref, t_traj, quat_traj_arr[k]) for k in range(4)
+        ])
+        q_norm = np.sqrt(np.sum(q_at_ref * q_at_ref))
+        q_ref_out[i] = q_at_ref / max(q_norm, 1e-12)
+        orbphase_at_tref_out[i] = np.interp(t_ref, t_traj, orbphase)
         in_range[i] = True
 
         if progress and (i + 1) % print_step == 0:
@@ -436,6 +490,8 @@ def forward_remap_t0_to_fref_gwsur_batch(
         "chiB_at_fref": chiB_out,
         "t_ref_M": t_ref_arr,
         "omega_at_fref": omega_at_fref,
+        "q_ref": q_ref_out,
+        "orbphase_at_tref": orbphase_at_tref_out,
         "in_range": in_range,
     }
 
