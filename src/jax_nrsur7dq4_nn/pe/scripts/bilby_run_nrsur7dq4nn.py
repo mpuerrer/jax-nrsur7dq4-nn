@@ -514,7 +514,6 @@ def main():
                 duration=duration,
                 sampling_frequency=sampling_frequency,
                 reference_frequency=reference_frequency,
-                minimum_frequency=minimum_frequency,
                 lal_f_min=0.0,
                 catch_waveform_errors=True,
             )
@@ -565,6 +564,12 @@ def main():
 
     # ── Interferometers ───────────────────────────────────────────────────
     ifos = bilby.gw.detector.InterferometerList(detectors)
+
+    # Apply the config's minimum_frequency to every detector.  Bilby otherwise
+    # defaults each detector to 20 Hz, so the analysis band (enforced downstream
+    # via ifo.frequency_mask in the likelihood) would silently ignore the config.
+    for ifo in ifos:
+        ifo.minimum_frequency = minimum_frequency
 
     if mode == "injection":
         injection_parameters = cfg_get(cfg, "injection_parameters")
