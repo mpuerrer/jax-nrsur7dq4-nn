@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+title: "jax-nrsur7dq4-nn: JAX neural-network surrogate for the NRSur7dq4 precessing BBH waveform model"
+version: "0.1.0"
+license: MIT
+type: software
+repository-code: "https://github.com/mpuerrer/jax-nrsur7dq4-nn"
+authors:
+  - family-names: "Pürrer"
+    given-names: "Michael"
+    orcid: "https://orcid.org/0000-0002-3329-9788"
+
+# TODO (revisit at paper time): once the accompanying paper is published,
+# fill in `preferred-citation` with its authors, title, journal/DOI, and year
+# so that "Cite this repository" points at the paper rather than the software.
+# preferred-citation:
+#   type: article
+#   title: "TBD"
+#   authors:
+#     - family-names: "Pürrer"
+#       given-names: "Michael"
+#   year: 2026
+#   doi: "TBD"
+
+references:
+  - type: article
+    title: "Surrogate models for precessing binary black hole simulations with unequal masses"
+    authors:
+      - family-names: "Varma"
+        given-names: "Vijay"
+      - name: "et al."
+    year: 2019
+    url: "https://arxiv.org/abs/1905.09300"
+  - type: software
+    title: "JaxNRSur"
+    notes: "Cubic spline interpolation module adapted from this project (MIT)."
+    repository-code: "https://github.com/kazewong/JaxNRSur"

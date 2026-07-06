@@ -1,0 +1,50 @@
+## LAL NRSur7dq4 FD recovery of a precessing 62.5/25 Msun BBH injection.
+## Companion runs: prec3b_lal_td.yaml (LAL TD recovery),
+##                 prec3b_nn_t0_gpu.yaml (NN + GPU batcher).
+## Same injection and priors across all three so posteriors are directly comparable.
+mode: injection
+
+outdir: outdir_prec3b_lal_fd
+label: prec3b_lal_fd
+
+sampler: dynesty
+npool: 60
+npoints: 2000
+naccept: 60
+maxmcmc: 5000
+dlogz: 0.1
+
+waveform: lal-fd
+injection_waveform: lal-td
+
+detectors: [H1, L1]
+duration: 4.0
+sampling_frequency: 4096.0
+minimum_frequency: 20.0
+reference_frequency: 20.0
+psd_gap: 8.0
+
+injection_parameters:
+  mass_1: 62.5
+  mass_2: 25.0
+  a_1: 0.7
+  tilt_1: 1.0471975512
+  phi_12: 1.7
+  a_2: 0.5
+  tilt_2: 0.5
+  phi_jl: 0.3
+  luminosity_distance: 600.0
+  theta_jn: 1.0471975512
+  psi: 2.659
+  phase: 1.3
+  geocent_time: 1126259642.413
+  ra: 1.375
+  dec: -1.2108
+
+chirp_mass_min: 20.0
+chirp_mass_max: 40.0
+luminosity_distance_min: 10.0
+luminosity_distance_max: 3000.0
+
+no_resume: false
+quick: false

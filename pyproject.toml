@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=42"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jax-nrsur7dq4-nn"
+version = "0.1.0"
+description = "JAX neural-network surrogate for the NRSur7dq4 precessing BBH waveform model"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "jax>=0.4.30",
+    "equinox>=0.11",
+    "h5py>=3.10",
+    "lineax>=0.0.6",
+    "jaxtyping>=0.2",
+]
+
+[project.scripts]
+# Console entry points for the PE application layer. These require the [pe]
+# extra to be installed (bilby, gwsurrogate, lalsuite); they will exit with a
+# clear ImportError otherwise.
+nrsur7dq4nn-bilby-run = "jax_nrsur7dq4_nn.pe.scripts.bilby_run_nrsur7dq4nn:main"
+nrsur7dq4nn-remap-posterior = "jax_nrsur7dq4_nn.pe.scripts.remap_posterior_t0_to_fref:main"
+
+[project.optional-dependencies]
+gpu = ["jax[cuda12]"]
+# Parameter-estimation application layer (jax_nrsur7dq4_nn.pe): bilby likelihood,
+# waveform sources, and the gwsurrogate spin-remap helpers.
+pe = [
+    "bilby",
+    "gwsurrogate",
+    "lalsuite",
+    "pyyaml",
+    "gwpy",
+    "matplotlib",
+]
+# Everything needed to run the test suite and lint (implies the pe layer).
+dev = [
+    "jax-nrsur7dq4-nn[pe]",
+    "pytest",
+    "pytest-cov",
+    "ruff",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

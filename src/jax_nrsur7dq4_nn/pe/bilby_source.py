@@ -1,0 +1,722 @@
+"""Bilby-compatible frequency-domain source model using the JAX NN surrogate.
+
+This module provides a source model function that can be passed directly to
+``bilby.gw.WaveformGenerator(frequency_domain_source_model=...)``.
+
+The surrogate produces a time-domain waveform which is windowed (Tukey),
+FFT'd, and returned as frequency-domain polarisations on bilby's
+``frequency_array``.  The same conditioning is used by
+:class:`~jax_nrsur7dq4_nn.pe.bilby_likelihood.JAXGravitationalWaveTransient`
+so the two paths agree by construction.
+
+Spin-input convention: the ``a_1, tilt_1, ...`` bilby parameters give
+Cartesian spins ``(s1, s2)``.  The default (``spin_remap_backend="t0"``)
+interprets these directly as spins at the start of the NN's native time
+grid (``t[0] ≈ -4300 M``), which is the frame the NN was trained in.  No
+backward dynamics integration runs per likelihood call.  This is the
+``f_low=0`` / ``t_ref=t[0]`` convention: the reference time is fixed by
+the surrogate, not by the requested spin state, so it is identical for
+every parameter point.
+
+For self-consistent PE this is the cheapest, cleanest choice: spin
+magnitudes are conserved under precession (so |a_1|, |a_2| priors are
+preserved) and isotropic directional priors are approximately preserved
+(precession is roughly a rigid rotation).  Posterior samples are
+"spins-at-t[0]"; if you need to compare with results reported at
+``f_ref = 20 Hz``, forward-integrate the posterior samples after sampling.
+
+For users who need the standard LALSim convention (spins specified at
+``reference_frequency``), two opt-in remap backends are available:
+
+  * ``"gwsurrogate"`` — gwsurrogate's ODE backward integration.  Gives t0
+    spins numerically identical to ``gwsurrogate.NRSur7dq4(f_ref=...)``,
+    correct for strongly-precessing configurations.  Requires either
+    ``gwsurrogate_dyn_sur`` in waveform_arguments or a prior call to
+    :func:`set_process_dyn_sur`.
+  * ``"newton"`` — JAX Newton solver in :mod:`jax_nrsur7dq4_nn.fref`.
+    Does not require gwsurrogate at inference time, but can fail to
+    converge for strongly precessing systems.
+
+When a remap backend is selected the surrogate is evaluated with the
+``t_ref`` returned by the remap so that ``orbphase(t_ref) = 0`` and the
+frame is anchored there — matching the ``dynamics_sur(omega_ref=...)``
+convention used by gwsurrogate/LAL.
+"""
+
+from __future__ import annotations
+
+import logging
+
+import numpy as np
+from bilby.gw.conversion import bilby_to_lalsimulation_spins
+from bilby.core.utils.constants import solar_mass as SOLAR_MASS_KG
+
+from jax_nrsur7dq4_nn.fref import WaveformDomainError
+
+_MTSUN_SI: float = 4.925491025543576e-06
+_MPC_SI: float = 3.085677581491367e+22
+_C_SI: float = 299792458.0
+
+_JIT_NN_FD_PIPELINE_CACHE: dict = {}
+
+# Running tally of rejected parameter points, keyed by reason. A point is
+# rejected when the surrogate cannot produce a waveform for it (spin remap out
+# of domain, or non-finite output); the source model then returns ``None`` so
+# bilby assigns -inf log-likelihood and the sampler moves on. The count gives a
+# sense of how much prior volume is being truncated.
+_REJECT_COUNTS: dict[str, int] = {}
+
+
+def _warn_rejected(reason: str, detail: str) -> None:
+    """Log a rate-limited warning that a parameter point was rejected.
+
+    During sampling the same out-of-domain region can be hit many thousands of
+    times; logging every occurrence would flood the log. Emit on the 1st, 2nd,
+    5th, then once per power-of-ten decade (10, 20, 50, 100, ...) so the user
+    keeps visibility of the running count without the spam.
+    """
+    n = _REJECT_COUNTS.get(reason, 0) + 1
+    _REJECT_COUNTS[reason] = n
+    decade = 10 ** int(np.floor(np.log10(n)))
+    if n in (1, 2, 5) or n % decade == 0:
+        logging.getLogger("bilby").warning(
+            "NRSur7dq4NN: rejected point (%s), occurrence #%d: %s",
+            reason, n, detail,
+        )
+
+
+def _get_jit_nn_fd_pipeline(model):
+    """Return a memoised eqx.filter_jit wrapping the entire NN→FD pipeline.
+
+    The model is **captured in closure**, not passed as an argument. Passing
+    an equinox Module as a JIT arg makes its ~50+ weight tensors dynamic
+    inputs, and the per-call binding/dispatch cost on CPU is huge (≳10×
+    slower than the captured-closure form). Capturing bakes the weights into
+    the trace as constants, matching the benchmark path.
+
+    Cached per ``id(model)`` — typically one entry per process for the
+    lifetime of a PE run. Different models (or freshly reloaded ones) get
+    their own JIT'd function and their own compilation.
+    """
+    key = id(model)
+    cached = _JIT_NN_FD_PIPELINE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    import equinox as eqx
+    import jax.numpy as jnp
+
+    @eqx.filter_jit
+    def _f(t_M_eval, sur_params, inclination, phi_ref,
+           t_ref, anchor_frame_at_tref,
+           valid_mask, amp, window, dt, t_start, freqs_fft, f_bilby):
+        hp_dim, hc_dim = model(
+            t_M_eval, sur_params,
+            inclination=inclination, phi_ref=phi_ref,
+            t_ref=t_ref, anchor_frame_at_tref=anchor_frame_at_tref,
+        )
+        hp_t = hp_dim.astype(jnp.float64) * amp * valid_mask * window
+        hc_t = hc_dim.astype(jnp.float64) * amp * valid_mask * window
+        phase_corr = jnp.exp(-2j * jnp.pi * freqs_fft * t_start)
+        hp_f = jnp.fft.rfft(hp_t) * dt * phase_corr
+        hc_f = jnp.fft.rfft(hc_t) * dt * phase_corr
+        hp_r = jnp.interp(f_bilby, freqs_fft, jnp.real(hp_f), left=0.0, right=0.0)
+        hp_i = jnp.interp(f_bilby, freqs_fft, jnp.imag(hp_f), left=0.0, right=0.0)
+        hc_r = jnp.interp(f_bilby, freqs_fft, jnp.real(hc_f), left=0.0, right=0.0)
+        hc_i = jnp.interp(f_bilby, freqs_fft, jnp.imag(hc_f), left=0.0, right=0.0)
+        return hp_r + 1j * hp_i, hc_r + 1j * hc_i
+
+    _JIT_NN_FD_PIPELINE_CACHE[key] = _f
+    return _f
+
+class LazyDynSur:
+    """Picklable lazy-loading proxy for gwsurrogate's dynamics surrogate.
+
+    gwsurrogate's internal dynamics surrogate contains locally-defined
+    functions that cannot be pickled, making it incompatible with
+    ``forkserver`` multiprocessing pools.  This proxy is picklable: it
+    holds no gwsurrogate state, and loads
+    ``gwsurrogate.LoadSurrogate("NRSur7dq4")._sur_dimless.dynamics_sur``
+    on first use inside each process, then caches the result.
+
+    Usage in ``waveform_arguments``::
+
+        waveform_arguments = dict(
+            geometric_model=geo_model,
+            gwsurrogate_dyn_sur=LazyDynSur(),
+            ...
+        )
+
+    Each worker pays the ~1 s gwsurrogate load cost once, on its first
+    likelihood evaluation, rather than at pool construction time.
+    """
+
+    def __init__(self):
+        self._inner = None
+
+    def _load(self):
+        if self._inner is None:
+            import gwsurrogate
+            sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
+            self._inner = sur._sur_dimless.dynamics_sur
+        return self._inner
+
+    def __call__(self, *args, **kwargs):
+        return self._load()(*args, **kwargs)
+
+    def __getattr__(self, name):
+        if name == "_inner":
+            raise AttributeError(name)
+        return getattr(self._load(), name)
+
+    def __reduce__(self):
+        # Pickle as a fresh unloaded instance — workers each load gwsurrogate
+        # themselves on first use.
+        return (self.__class__, ())
+
+
+_process_model = None
+_process_dyn_sur = None
+
+
+def set_process_model(model) -> None:
+    """Set a process-level geometric model used as fallback by the source function.
+
+    For multiprocessing with spawn, call this in the main process (so it can
+    evaluate the likelihood locally) and in each worker via a pool initializer.
+    Then set ``geometric_model=None`` in ``waveform_arguments`` so that the
+    heavy model object is not pickled with the bilby likelihood.
+    """
+    global _process_model
+    _process_model = model
+
+
+def set_process_dyn_sur(dyn_sur) -> None:
+    """Set a process-level gwsurrogate dynamics surrogate for spin remapping.
+
+    Obtain ``dyn_sur`` via::
+
+        sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
+        dyn_sur = sur._sur_dimless.dynamics_sur
+
+    For multiprocessing with spawn, call this (or :func:`init_process_gwsurrogate`)
+    in each worker initializer.  Then omit ``gwsurrogate_dyn_sur`` from
+    ``waveform_arguments`` so the object is not pickled with the likelihood.
+    """
+    global _process_dyn_sur
+    _process_dyn_sur = dyn_sur
+
+
+def init_process_model() -> None:
+    """Pool initializer for spawn workers: loads the surrogate model."""
+    from jax_nrsur7dq4_nn import NRSur7dq4NNModelGeometric
+
+    set_process_model(NRSur7dq4NNModelGeometric())
+
+
+def init_process_gwsurrogate() -> None:
+    """Pool initializer for spawn workers: loads the gwsurrogate dynamics surrogate."""
+    import gwsurrogate
+
+    sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
+    set_process_dyn_sur(sur._sur_dimless.dynamics_sur)
+
+
+def _tukey_window(N: int, alpha: float) -> np.ndarray:
+    """Tukey window identical to ``scipy.signal.windows.tukey``."""
+    t = np.linspace(0.0, 1.0, N, endpoint=True)
+    w = alpha / 2.0
+    return np.where(
+        t < w,
+        0.5 * (1.0 - np.cos(np.pi * t / w)),
+        np.where(t > 1.0 - w, 0.5 * (1.0 - np.cos(np.pi * (1.0 - t) / w)), 1.0),
+    )
+
+
+def build_td_grid(
+    duration: float,
+    sampling_frequency: float,
+    post_merger: float = 2.0,
+):
+    """Construct the TD evaluation grid used by the bilby/JAX adapters.
+
+    The grid is chosen so that the surrogate peak (``t_M = 0``) lands inside
+    the buffer with ``post_merger`` seconds of room after it. After the FD
+    phase correction ``exp(-2πi f t_start)``, the returned frequency-domain
+    strain represents a TD signal whose peak is at ``t = 0`` in the FD
+    reference frame — bilby's IFO then shifts that to ``geocent_time``.
+
+    Parameters
+    ----------
+    duration : float
+        Analysis segment duration [s].
+    sampling_frequency : float
+        Sampling frequency [Hz].
+    post_merger : float
+        Seconds of buffer space after the waveform peak. Must be large
+        enough for the ringdown (≳ 50 M for NRSur7dq4) and the Tukey
+        roll-off not to bite into the merger/ringdown. Default 2.0 s.
+
+    Returns
+    -------
+    N : int
+    dt : float
+    t_start : float
+        First sample's physical time (``t_M = 0`` at ``t = 0``).
+    t_phys : np.ndarray of shape (N,)
+    """
+    if not (0.0 < post_merger <= duration):
+        raise ValueError(
+            f"post_merger must satisfy 0 < post_merger <= duration, "
+            f"got post_merger={post_merger}, duration={duration}"
+        )
+    N = int(duration * sampling_frequency)
+    dt = 1.0 / sampling_frequency
+    t_start = -(duration - post_merger)
+    t_phys = t_start + np.arange(N) * dt
+    return N, dt, t_start, t_phys
+
+
+def nrsur7dq4_nn_frequency_domain(
+    frequency_array,
+    mass_1,
+    mass_2,
+    luminosity_distance,
+    a_1,
+    tilt_1,
+    phi_12,
+    a_2,
+    tilt_2,
+    phi_jl,
+    theta_jn,
+    phase,
+    **kwargs,
+):
+    """Bilby FD source model wrapping the JAX NRSur7dq4 neural surrogate.
+
+    This function has the same signature as ``bilby.gw.source.lal_binary_black_hole``
+    and can be used as a drop-in replacement via::
+
+        wfg = bilby.gw.WaveformGenerator(
+            duration=..., sampling_frequency=...,
+            frequency_domain_source_model=nrsur7dq4_nn_frequency_domain,
+            waveform_arguments=dict(geometric_model=geo_model),
+        )
+
+    Parameters
+    ----------
+    frequency_array : ndarray
+        Frequencies [Hz] at which bilby wants the strain.
+    mass_1, mass_2 : float
+        Component masses in solar masses (mass_1 >= mass_2).
+    luminosity_distance : float
+        Luminosity distance in Mpc.
+    a_1, a_2 : float
+        Dimensionless spin magnitudes.
+    tilt_1, tilt_2 : float
+        Spin tilt angles [rad].
+    phi_12, phi_jl : float
+        Spin azimuthal angles [rad].
+    theta_jn : float
+        Inclination angle between total angular momentum and line of sight [rad].
+    phase : float
+        Reference phase [rad].
+    **kwargs
+        Must contain ``geometric_model`` (:class:`NRSur7dq4NNModelGeometric`).
+        Optional keys:
+
+        ``duration``, ``sampling_frequency``, ``tukey_alpha``,
+        ``reference_frequency``, ``minimum_frequency``
+
+        ``spin_remap_backend`` : ``"t0"`` (default), ``"gwsurrogate"``, or
+            ``"newton"``.
+            ``"t0"`` skips the spin remap and feeds the bilby cartesian spins
+            directly to the NN as spins at ``t[0] ≈ -4300 M`` (the start of
+            the surrogate's native grid).  No gwsurrogate dependency at
+            evaluation time, no per-call ODE/Newton solve, fixed reference
+            time across the prior.  See module docstring for the prior
+            interpretation.
+            ``"gwsurrogate"`` and ``"newton"`` interpret the cartesian spins
+            at ``reference_frequency`` (standard LALSim convention) and
+            remap them to ``t[0]`` per-call.  ``"gwsurrogate"`` uses ODE
+            backward integration and requires either ``gwsurrogate_dyn_sur``
+            below or a prior call to :func:`set_process_dyn_sur`.
+            ``"newton"`` uses the JAX-based solver in
+            :mod:`jax_nrsur7dq4_nn.fref` and needs no gwsurrogate at
+            inference time but can fail for strongly precessing systems.
+
+        ``gwsurrogate_dyn_sur`` : gwsurrogate dynamics surrogate object.
+            Required when ``spin_remap_backend="gwsurrogate"`` unless
+            :func:`set_process_dyn_sur` was called beforehand; ignored by
+            the ``"t0"`` and ``"newton"`` backends.  Obtain via::
+
+                sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
+                dyn_sur = sur._sur_dimless.dynamics_sur
+
+    Returns
+    -------
+    dict
+        ``{'plus': h_plus(f), 'cross': h_cross(f)}`` as complex ndarrays
+        of the same length as *frequency_array*.
+    """
+    import jax.numpy as jnp
+
+    geometric_model = kwargs.get("geometric_model") or _process_model
+    if geometric_model is None:
+        raise RuntimeError(
+            "No geometric model available. Either pass geometric_model in "
+            "waveform_arguments or call set_process_model() first."
+        )
+    duration = float(kwargs.get("duration", 8.0))
+    f_s = float(kwargs.get("sampling_frequency", 4096.0))
+    tukey_alpha = float(kwargs.get("tukey_alpha", 0.1))
+    f_ref = float(kwargs.get("reference_frequency", 20.0))
+    post_merger = float(kwargs.get("post_merger", 2.0))
+
+    # ── 1. Convert bilby spin parameters → Cartesian + inclination ───────
+    # For NRSur7dq4, spins are defined at the starting frequency.
+    # We pass f_ref to lalsimulation for the frame rotation; this should
+    # be set to the starting frequency of the waveform (f_min ≈ 20 Hz).
+    iota, s1x, s1y, s1z, s2x, s2y, s2z = bilby_to_lalsimulation_spins(
+        theta_jn=theta_jn,
+        phi_jl=phi_jl,
+        tilt_1=tilt_1,
+        tilt_2=tilt_2,
+        phi_12=phi_12,
+        a_1=a_1,
+        a_2=a_2,
+        mass_1=mass_1 * SOLAR_MASS_KG,
+        mass_2=mass_2 * SOLAR_MASS_KG,
+        reference_frequency=f_ref,
+        phase=phase,
+    )
+
+    q = mass_1 / mass_2
+    M_total = mass_1 + mass_2
+    M_total_sec = M_total * _MTSUN_SI
+
+    # ── 2. Spin convention: cartesian spins → NN input ───────────────────
+    # bilby_to_lalsimulation_spins returns cartesian (s1, s2) in the L-aligned
+    # frame.  The default ``t0`` backend interprets these directly as spins
+    # at the surrogate's t[0]; the ``gwsurrogate``/``newton`` backends treat
+    # them as spins at reference_frequency and remap to t[0] per-call.
+    chiA_at_fref = np.array([s1x, s1y, s1z])
+    chiB_at_fref = np.array([s2x, s2y, s2z])
+
+    spin_remap_backend = kwargs.get("spin_remap_backend", "t0")
+
+    # The remap backends can request a spin state the surrogate cannot
+    # represent (e.g. a low-total-mass system whose waveform starts above the
+    # requested reference_frequency, so omega_ref < omega_0). Such points raise
+    # WaveformDomainError; we reject them by returning None so bilby assigns
+    # -inf log-likelihood and the sampler moves on, rather than crashing the
+    # whole run. Config errors (unknown backend, missing dyn_sur) are *not*
+    # WaveformDomainError and still propagate.
+    try:
+        if spin_remap_backend == "t0":
+            sur_params_remap = np.concatenate(
+                [[q], chiA_at_fref, chiB_at_fref]
+            )
+            _remap_info = {"t_ref": None}
+        elif spin_remap_backend == "gwsurrogate":
+            dyn_sur = kwargs.get("gwsurrogate_dyn_sur") or _process_dyn_sur
+            if dyn_sur is None:
+                raise RuntimeError(
+                    "spin_remap_backend='gwsurrogate' requires a gwsurrogate "
+                    "dynamics surrogate. Pass gwsurrogate_dyn_sur in "
+                    "waveform_arguments, or call set_process_dyn_sur() / "
+                    "init_process_gwsurrogate() before evaluating the likelihood."
+                )
+            from jax_nrsur7dq4_nn.pe.spin_remap_gwsur import find_input_spins_gwsur
+            sur_params_remap, _remap_info = find_input_spins_gwsur(
+                dyn_sur, q, chiA_at_fref, chiB_at_fref,
+                f_ref_Hz=f_ref, M_total_Msun=M_total,
+            )
+        elif spin_remap_backend == "newton":
+            from jax_nrsur7dq4_nn.fref import find_input_spins_at_fref_Hz
+            sur_params_remap, _remap_info = find_input_spins_at_fref_Hz(
+                geometric_model, q, chiA_at_fref, chiB_at_fref,
+                f_ref_Hz=f_ref, M_total_Msun=M_total,
+            )
+        else:
+            raise ValueError(
+                f"Unknown spin_remap_backend={spin_remap_backend!r}. "
+                "Choose 't0', 'gwsurrogate', or 'newton'."
+            )
+    except WaveformDomainError as exc:
+        _warn_rejected("spin remap out of domain", str(exc))
+        return None
+
+    sur_params = jnp.asarray(sur_params_remap, dtype=jnp.float64)
+
+    # ── 3. Build time grid and evaluate surrogate ────────────────────────
+    # Grid places the surrogate peak (t_M=0) at t=0 with `post_merger`
+    # seconds of buffer after it, so the ringdown is captured and the
+    # Tukey roll-off never touches the merger.
+    N, dt, t_start, t_phys = build_td_grid(duration, f_s, post_merger)
+    t_M = t_phys / M_total_sec
+
+    t_native_min = float(geometric_model.t_native[0])
+    t_native_max = float(geometric_model.t_native[-1])
+
+    t_M_jax = jnp.array(t_M, dtype=jnp.float64)
+    valid_mask = (t_M_jax >= t_native_min) & (t_M_jax <= t_native_max)
+    t_M_eval = jnp.clip(t_M_jax, t_native_min, t_native_max)
+
+    # For the remap backends, reuse the reference time computed by the remap.
+    # gwsurrogate fixes t_ref from the requested spins-at-f_ref state, then
+    # evolves from that epoch. For the ``t0`` backend, t_ref is None and the
+    # NN's natural t[0] frame is used (no orbphase shift, no quaternion
+    # rotation).
+    #
+    # t_ref_M must be a JAX scalar (not Python float) when non-None: eqx.filter_jit
+    # treats Python scalars as static, so a fresh compilation would fire on every
+    # likelihood evaluation when t_ref drifts (~8s/call vs ~20ms steady-state).
+    # ``None`` and tracer are distinct trace types, so the t0 path keeps its own
+    # compiled trace and is unaffected.
+    t_ref_M_val = _remap_info["t_ref"]
+    anchor_frame = t_ref_M_val is not None
+    t_ref_M = (jnp.asarray(t_ref_M_val, dtype=jnp.float64)
+               if anchor_frame else None)
+
+    # ── 3-5. JIT'd block: model eval → amp/mask/window → FFT → interp ──
+    # Pre-build all dynamic JAX arrays so eqx.filter_jit treats them as
+    # dynamic (Python floats would be static and trigger a recompile per
+    # likelihood evaluation).
+    amp = M_total_sec * _C_SI / (luminosity_distance * _MPC_SI)
+    window = jnp.array(_tukey_window(N, tukey_alpha), dtype=jnp.float64)
+    freqs_fft = jnp.array(np.fft.rfftfreq(N, d=dt), dtype=jnp.float64)
+    f_bilby = jnp.array(frequency_array, dtype=jnp.float64)
+
+    h_plus_j, h_cross_j = _get_jit_nn_fd_pipeline(geometric_model)(
+        t_M_eval, sur_params,
+        jnp.asarray(iota, dtype=jnp.float64),
+        jnp.asarray(phase, dtype=jnp.float64),
+        t_ref_M, anchor_frame,
+        valid_mask,
+        jnp.asarray(amp, dtype=jnp.float64),
+        window,
+        jnp.asarray(dt, dtype=jnp.float64),
+        jnp.asarray(t_start, dtype=jnp.float64),
+        freqs_fft, f_bilby,
+    )
+    h_plus = np.array(h_plus_j)
+    h_cross = np.array(h_cross_j)
+
+    # Guard against non-finite output (e.g. NN extrapolation blow-up at the
+    # edge of the training range). Reject the point rather than feeding NaN/inf
+    # into the likelihood, which would poison the evidence integral.
+    if not (np.all(np.isfinite(h_plus)) and np.all(np.isfinite(h_cross))):
+        _warn_rejected(
+            "non-finite waveform",
+            f"q={q:.4f}, M_total={M_total:.2f} Msun, "
+            f"backend={spin_remap_backend}",
+        )
+        return None
+
+    return dict(plus=h_plus, cross=h_cross)
+
+
+def _condition_td_to_fd_numpy(
+    t_raw: np.ndarray,
+    hp_raw: np.ndarray,
+    hc_raw: np.ndarray,
+    frequency_array: np.ndarray,
+    duration: float,
+    sampling_frequency: float,
+    tukey_alpha: float = 0.1,
+    post_merger: float = 2.0,
+) -> dict:
+    """Numpy mirror of the Tukey/FFT/epoch conditioning used by the JAX path.
+
+    Resamples a peak-aligned TD waveform onto :func:`build_td_grid`'s canonical
+    grid (peak at ``t = 0`` inside a ``post_merger``-second buffer), applies
+    a Tukey window, FFTs, applies the ``exp(-2πi f t_start)`` epoch correction,
+    and linearly interpolates onto bilby's ``frequency_array``.
+
+    Steps and constants exactly match :func:`nrsur7dq4_nn_frequency_domain`'s
+    post-evaluation conditioning, so any TD waveform passed through here is
+    bilby-compatible in the same frame as the NN adapter.
+
+    Parameters
+    ----------
+    t_raw : ndarray
+        Sample times [s] of the input TD. Must be peak-aligned to ``t = 0``.
+    hp_raw, hc_raw : ndarray
+        Plus/cross polarisations [strain] sampled at ``t_raw``.
+    frequency_array : ndarray
+        Target frequency grid [Hz] supplied by bilby's WaveformGenerator.
+    duration, sampling_frequency : float
+        Analysis-segment specification — must match the bilby WaveformGenerator.
+    tukey_alpha : float
+    post_merger : float
+        Post-peak buffer [s]. Default 2.0 s; same as the NN path's default.
+
+    Returns
+    -------
+    dict
+        ``{'plus': h_plus(f), 'cross': h_cross(f)}``.
+    """
+    N, dt, t_start, t_phys = build_td_grid(duration, sampling_frequency, post_merger)
+
+    hp_t = np.interp(t_phys, t_raw, hp_raw, left=0.0, right=0.0)
+    hc_t = np.interp(t_phys, t_raw, hc_raw, left=0.0, right=0.0)
+
+    w = _tukey_window(N, tukey_alpha)
+    hp_t = hp_t * w
+    hc_t = hc_t * w
+
+    freqs_fft = np.fft.rfftfreq(N, d=dt)
+    phase_corr = np.exp(-2j * np.pi * freqs_fft * t_start)
+
+    hp_f = np.fft.rfft(hp_t) * dt * phase_corr
+    hc_f = np.fft.rfft(hc_t) * dt * phase_corr
+
+    f_arr = np.asarray(frequency_array)
+    h_plus = (np.interp(f_arr, freqs_fft, hp_f.real, left=0.0, right=0.0)
+              + 1j * np.interp(f_arr, freqs_fft, hp_f.imag, left=0.0, right=0.0))
+    h_cross = (np.interp(f_arr, freqs_fft, hc_f.real, left=0.0, right=0.0)
+               + 1j * np.interp(f_arr, freqs_fft, hc_f.imag, left=0.0, right=0.0))
+
+    return dict(plus=h_plus, cross=h_cross)
+
+
+def _peak_align(t: np.ndarray, hp: np.ndarray, hc: np.ndarray) -> np.ndarray:
+    """Return a copy of ``t`` shifted so that the |h|² peak sits at t = 0."""
+    env = hp * hp + hc * hc
+    ip = int(np.argmax(env))
+    return t - t[ip]
+
+
+def lal_nrsur7dq4_td_frequency_domain(
+    frequency_array,
+    mass_1,
+    mass_2,
+    luminosity_distance,
+    a_1,
+    tilt_1,
+    phi_12,
+    a_2,
+    tilt_2,
+    phi_jl,
+    theta_jn,
+    phase,
+    **kwargs,
+):
+    """Bilby FD source model wrapping LAL ``NRSur7dq4`` via TD + custom conditioning.
+
+    Drop-in alternative to :func:`nrsur7dq4_nn_frequency_domain` that calls
+    ``lalsimulation.SimInspiralChooseTDWaveform`` with the ``NRSur7dq4``
+    approximant, peak-aligns the TD output, and feeds it through the same
+    Tukey-window + FFT + epoch-correction conditioning used by the NN adapter
+    (:func:`_condition_td_to_fd_numpy`).
+
+    Use this to compare NN-vs-NRSur posteriors with conditioning held fixed:
+    the only thing that differs between this source model and
+    :func:`nrsur7dq4_nn_frequency_domain` is the underlying TD waveform.
+    Bilby's native ``lal_binary_black_hole`` path goes through ``SimInspiralFD``
+    with Planck-taper + high-pass instead, so it conflates conditioning with
+    waveform content.
+
+    Spin convention
+    ---------------
+    Cartesian spins are interpreted at ``reference_frequency`` (LALSim
+    convention).  This is equivalent to the JAX adapter's ``"gwsurrogate"`` /
+    ``"newton"`` ``spin_remap_backend`` — for an apples-to-apples comparison,
+    run the NN side with ``spin_remap_backend="gwsurrogate"``.
+
+    Parameters
+    ----------
+    frequency_array, mass_1, mass_2, luminosity_distance, a_1, tilt_1, phi_12,
+    a_2, tilt_2, phi_jl, theta_jn, phase
+        Same as :func:`nrsur7dq4_nn_frequency_domain`.
+    **kwargs
+        Recognised keys:
+
+        ``duration``, ``sampling_frequency``, ``tukey_alpha``, ``post_merger``
+            Analysis-grid parameters; must match the bilby WaveformGenerator.
+        ``reference_frequency`` : float
+            f_ref [Hz]. Spins are defined here.
+        ``minimum_frequency`` : float
+            Analysis ``f_min`` [Hz]. Default 20.
+        ``lal_f_min`` : float
+            ``f_min`` passed to ``SimInspiralChooseTDWaveform`` [Hz]. Default
+            ``0.0``, which LAL interprets as "use the surrogate's full native
+            span and apply no Planck taper" — this matches gwsurrogate's
+            ``f_low=0`` mode and the JAX adapter's behaviour, so the only
+            difference between this source and the NN source is the underlying
+            waveform content. LAL also accepts any value above the
+            surrogate's native ``f_min`` for the requested mass/spin
+            (≈ 11 Hz for a M ~ 95 M⊙ system at moderate spin); intermediate
+            values raise a ``RuntimeError`` from LAL.
+
+    Returns
+    -------
+    dict
+        ``{'plus': h_plus(f), 'cross': h_cross(f)}`` on ``frequency_array``.
+    """
+    import lal
+    import lalsimulation as lalsim
+
+    duration = float(kwargs.get("duration", 4.0))
+    f_s = float(kwargs.get("sampling_frequency", 4096.0))
+    tukey_alpha = float(kwargs.get("tukey_alpha", 0.1))
+    post_merger = float(kwargs.get("post_merger", 2.0))
+    f_ref = float(kwargs.get("reference_frequency", 20.0))
+    f_min = float(kwargs.get("minimum_frequency", 20.0))
+    lal_f_min = float(kwargs.get("lal_f_min", 0.0))
+
+    # ── 1. Convert bilby spin parameters → Cartesian + inclination ───────
+    iota, s1x, s1y, s1z, s2x, s2y, s2z = bilby_to_lalsimulation_spins(
+        theta_jn=theta_jn,
+        phi_jl=phi_jl,
+        tilt_1=tilt_1,
+        tilt_2=tilt_2,
+        phi_12=phi_12,
+        a_1=a_1,
+        a_2=a_2,
+        mass_1=mass_1 * SOLAR_MASS_KG,
+        mass_2=mass_2 * SOLAR_MASS_KG,
+        reference_frequency=f_ref,
+        phase=phase,
+    )
+
+    # ── 2. Generate TD waveform via LAL ──────────────────────────────────
+    wfdict = lal.CreateDict()
+    approx = lalsim.GetApproximantFromString("NRSur7dq4")
+    dt = 1.0 / f_s
+    m1_kg = float(mass_1) * lal.MSUN_SI
+    m2_kg = float(mass_2) * lal.MSUN_SI
+    dist_m = float(luminosity_distance) * 1e6 * lal.PC_SI
+
+    try:
+        hp_ts, hc_ts = lalsim.SimInspiralChooseTDWaveform(
+            m1_kg, m2_kg,
+            float(s1x), float(s1y), float(s1z),
+            float(s2x), float(s2y), float(s2z),
+            dist_m, float(iota), float(phase),
+            0.0, 0.0, 0.0,
+            dt, lal_f_min, f_ref, wfdict, approx,
+        )
+    except RuntimeError:
+        # NRSur7dq4 raises RuntimeError (XLAL domain error) when the requested
+        # f_low/f_ref is below the surrogate's minimum omega for the given
+        # mass/spin configuration.  Return None so bilby maps this sample to
+        # -inf log-likelihood and the sampler skips it.
+        return None
+    hp_raw = np.asarray(hp_ts.data.data, dtype=np.float64)
+    hc_raw = np.asarray(hc_ts.data.data, dtype=np.float64)
+    epoch = hp_ts.epoch.gpsSeconds + hp_ts.epoch.gpsNanoSeconds * 1e-9
+    t_raw = epoch + np.arange(len(hp_raw)) * dt
+
+    # ── 3. Peak-align so |h|^2 peak sits at t = 0 ────────────────────────
+    t_aligned = _peak_align(t_raw, hp_raw, hc_raw)
+
+    # ── 4. Tukey + FFT + epoch correction (identical to NN adapter) ──────
+    return _condition_td_to_fd_numpy(
+        t_aligned, hp_raw, hc_raw, frequency_array,
+        duration=duration,
+        sampling_frequency=f_s,
+        tukey_alpha=tukey_alpha,
+        post_merger=post_merger,
+    )

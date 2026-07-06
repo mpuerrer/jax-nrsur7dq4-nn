@@ -1,0 +1,55 @@
+# ── Mode ──────────────────────────────────────────────────────────────────────
+mode: real-event           # injection | real-event
+
+# ── Output ────────────────────────────────────────────────────────────────────
+outdir: outdir_gw150914_lal_td
+label: nrsur7dq4nn_gw150914_lal_td   # spin convention is appended automatically
+
+# ── Sampler ───────────────────────────────────────────────────────────────────
+sampler: dynesty           # dynesty | bilby_mcmc
+
+# dynesty
+npool: 60
+npoints: 1000
+naccept: 60
+maxmcmc: 5000
+dlogz: 0.1
+
+# bilby_mcmc (ignored when sampler: dynesty)
+nsamples: 1000
+ntemps: 8
+L1steps: 100
+
+# Likelihood backend.
+likelihood_backend: bilby-cpu     # bilby-cpu | gpu-batcher
+
+# ── Waveform ──────────────────────────────────────────────────────────────────
+waveform: lal-td           # nn | lal-td | lal-fd
+
+# ── Data ──────────────────────────────────────────────────────────────────────
+event: "GW150914"          # passed to bilby.gw.utils.get_event_time
+detectors: [H1, L1]
+duration: 4.0              # seconds
+sampling_frequency: 2048.0 # Hz
+minimum_frequency: 20.0    # Hz
+reference_frequency: 20.0  # Hz
+roll_off: 1.0              # Tukey roll-off (seconds)
+psd_duration: 1024         # seconds of off-source data for PSD estimation
+psd_gap: 0.0               # seconds between end of analysis segment and start of PSD segment
+# start_time_offset: how far before trigger_time the analysis segment begins
+start_time_offset: 2.0     # seconds  (start_time = trigger_time - start_time_offset)
+
+# ── Priors ────────────────────────────────────────────────────────────────────
+# NRSur7dq4 validity: mass_ratio in [1/4, 1], spins in [0, 0.8]
+# f_ref=20 Hz requires M_total > ~50 Msun (omega_min=0.0154 rad).
+# At q=1 that means chirp_mass > ~21 Msun; 20.0 is a safe floor.
+# chirp_mass and luminosity_distance bounds are event-specific.
+chirp_mass_min: 20.0
+chirp_mass_max: 60.0
+luminosity_distance_min: 10.0
+luminosity_distance_max: 2000.0
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
+no_resume: false
+quick: false
+
