@@ -50,3 +50,15 @@ where = ["src"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.ruff.lint]
+ignore = [
+    "F722",  # jaxtyping shape strings, e.g. Float[Array, "7"] — not valid Python syntax
+    "E741",  # "l" is the standard symbol for the multipole index ℓ
+]
+
+[tool.ruff.lint.per-file-ignores]
+# jaxtyping single-name dims like Float[Array, "F"] parse as undefined names
+"src/jax_nrsur7dq4_nn/pe/bilby_likelihood.py" = ["F821"]
+# JAX x64 must be configured before `import jax.numpy`, so imports aren't top-only
+"src/jax_nrsur7dq4_nn/pe/scripts/importance_sampling_bilby.py" = ["E402"]

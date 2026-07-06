@@ -21,7 +21,6 @@ Reisswig convention for spin-weighted spherical harmonics.
 
 from __future__ import annotations
 
-import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float
 

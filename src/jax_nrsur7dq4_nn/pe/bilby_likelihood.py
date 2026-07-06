@@ -20,7 +20,6 @@ Typical workflow::
 
 from __future__ import annotations
 
-from functools import partial
 
 import equinox as eqx
 import jax
@@ -502,7 +501,6 @@ class JAXGravitationalWaveTransient:
             Returns ``(n_samples,)`` log-likelihood array.
         """
         single_ll = self._make_single_ll_fn()
-        jitted_single = eqx.filter_jit(single_ll)
 
         batched_ll = jax.vmap(single_ll)
         jitted_batched = eqx.filter_jit(batched_ll)

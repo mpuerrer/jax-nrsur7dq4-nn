@@ -15,10 +15,12 @@ bilby_cython_time = pytest.importorskip("bilby_cython.time")
 
 
 @pytest.fixture(scope="module")
-def geo_model():
+def geo_model(h5_path):
+    # ``h5_path`` (from conftest) skips the test when the model weights are not
+    # available, so these tests degrade gracefully instead of erroring.
     from jax_nrsur7dq4_nn import NRSur7dq4NNModelGeometric
 
-    return NRSur7dq4NNModelGeometric()
+    return NRSur7dq4NNModelGeometric(h5_path)
 
 
 DURATION = 8.0

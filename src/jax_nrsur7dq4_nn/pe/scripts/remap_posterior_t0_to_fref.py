@@ -210,7 +210,7 @@ def main() -> int:
 
     # ── Step 2: forward-remap to f_ref ─────────────────────────────────
     if args.remap_backend == "nn":
-        print(f"Loading NN surrogate ...", file=sys.stderr)
+        print("Loading NN surrogate ...", file=sys.stderr)
         model = NRSur7dq4NNModelGeometric()
         print(f"Forward-remapping (NN) to f_ref = {args.f_ref_hz} Hz ...",
               file=sys.stderr)
@@ -218,7 +218,7 @@ def main() -> int:
             model, params, M_total, f_ref_Hz=args.f_ref_hz,
         )
     else:
-        print(f"Loading gwsurrogate ...", file=sys.stderr)
+        print("Loading gwsurrogate ...", file=sys.stderr)
         import gwsurrogate
         sur = gwsurrogate.LoadSurrogate("NRSur7dq4")
         dyn_sur = sur._sur_dimless.dynamics_sur

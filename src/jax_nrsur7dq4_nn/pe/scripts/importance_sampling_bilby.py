@@ -304,7 +304,7 @@ def main():
     kl_divergence = max_entropy - entropy
     perplexity = np.exp(entropy)
 
-    print(f"\n  === Importance Sampling Diagnostics ===")
+    print("\n  === Importance Sampling Diagnostics ===")
     print(f"  Total samples:       {n_samples}")
     print(f"  Effective samples:   {n_eff:.1f} ({100 * efficiency:.1f}%)")
     print(f"  Max weight:          {max_weight:.6f}")
@@ -424,14 +424,14 @@ def main():
         parameters=truths_kwarg,
         filename=os.path.join(args.outdir, f"{args.label}_corner_original.png"),
     )
-    print(f"  Saved original corner plot")
+    print("  Saved original corner plot")
 
     # Resampled posterior
     resampled_result.plot_corner(
         parameters=truths_kwarg,
         filename=os.path.join(args.outdir, f"{args.label}_corner_resampled.png"),
     )
-    print(f"  Saved resampled corner plot")
+    print("  Saved resampled corner plot")
 
     # Comparison: overlay original and resampled
     try:

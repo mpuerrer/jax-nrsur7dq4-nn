@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: test (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    env:
+      # Where the loader looks for the (non-git) model weights.
+      JAX_NRSUR7DQ4_NN_H5: ${{ github.workspace }}/.weights/NRSur7dq4_NN.h5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package (base deps + pytest)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . pytest
+
+      - name: Smoke checks
+        run: |
+          # Core must import with base deps only.
+          python -c "import jax_nrsur7dq4_nn as m; print('core import OK', m.__version__)"
+          # All modules (incl. the pe subpackage) must at least byte-compile.
+          python -m compileall -q src/jax_nrsur7dq4_nn
+
+      # The numerical tests need the model weights (distributed via Zenodo, not
+      # in git). Set a repository variable WEIGHTS_URL (Settings -> Secrets and
+      # variables -> Actions -> Variables) to the download URL to run them.
+      # If unset, weight-dependent tests skip and the run still validates
+      # install / imports / collection.
+      - name: Cache model weights
+        if: vars.WEIGHTS_URL != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.weights
+          key: weights-${{ runner.os }}-v1
+      - name: Fetch model weights
+        if: vars.WEIGHTS_URL != ''
+        run: |
+          mkdir -p "$(dirname "$JAX_NRSUR7DQ4_NN_H5")"
+          if [ ! -f "$JAX_NRSUR7DQ4_NN_H5" ]; then
+            curl -fsSL "${{ vars.WEIGHTS_URL }}" -o "$JAX_NRSUR7DQ4_NN_H5"
+          fi
+
+      - name: Run tests
+        run: pytest -q
+
+  lint:
+    name: lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - run: ruff check src tests

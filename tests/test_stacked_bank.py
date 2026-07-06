@@ -17,7 +17,6 @@ will flag it; the faithfulness assertions are architecture-agnostic.
 """
 
 import numpy as np
-import pytest
 
 import equinox as eqx
 import jax
@@ -175,7 +174,8 @@ def _sample_physical(model, rng):
 
 
 def _mismatch(a, b):
-    a = np.asarray(a, np.float64); b = np.asarray(b, np.float64)
+    a = np.asarray(a, np.float64)
+    b = np.asarray(b, np.float64)
     denom = np.sqrt(np.sum(a * a) * np.sum(b * b))
     return 1.0 - np.sum(a * b) / denom if denom > 0 else 0.0
 

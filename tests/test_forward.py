@@ -12,7 +12,6 @@ Tests cover:
 import numpy as np
 import pytest
 
-import jax
 import jax.numpy as jnp
 import equinox as eqx
 

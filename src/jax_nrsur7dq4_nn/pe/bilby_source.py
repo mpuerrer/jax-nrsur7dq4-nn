@@ -663,7 +663,6 @@ def lal_nrsur7dq4_td_frequency_domain(
     tukey_alpha = float(kwargs.get("tukey_alpha", 0.1))
     post_merger = float(kwargs.get("post_merger", 2.0))
     f_ref = float(kwargs.get("reference_frequency", 20.0))
-    f_min = float(kwargs.get("minimum_frequency", 20.0))
     lal_f_min = float(kwargs.get("lal_f_min", 0.0))
 
     # ── 1. Convert bilby spin parameters → Cartesian + inclination ───────
