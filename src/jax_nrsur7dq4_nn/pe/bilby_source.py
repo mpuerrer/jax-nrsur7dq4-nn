@@ -53,9 +53,11 @@ from bilby.core.utils.constants import solar_mass as SOLAR_MASS_KG
 
 from jax_nrsur7dq4_nn.fref import WaveformDomainError
 
-_MTSUN_SI: float = 4.925491025543576e-06
-_MPC_SI: float = 3.085677581491367e+22
-_C_SI: float = 299792458.0
+from jax_nrsur7dq4_nn.constants import (
+    MTSUN_SI as _MTSUN_SI,
+    MPC_SI as _MPC_SI,
+    C_SI as _C_SI,
+)
 
 _JIT_NN_FD_PIPELINE_CACHE: dict = {}
 

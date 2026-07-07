@@ -14,7 +14,7 @@ from __future__ import annotations
 import jax.numpy as jnp
 from jaxtyping import Array, Float
 
-_C_SI: float = 299792458.0
+from jax_nrsur7dq4_nn.constants import C_SI as _C_SI
 
 
 def _wave_frame_vectors(

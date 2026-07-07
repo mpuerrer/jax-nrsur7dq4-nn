@@ -33,10 +33,12 @@ from jax_nrsur7dq4_nn.pe.detector_response import (
     time_delay_from_geocenter,
 )
 from jax_nrsur7dq4_nn.model import NRSur7dq4NNModelGeometric
-
-_MTSUN_SI: float = 4.925491025543576e-06
-_MPC_SI: float = 3.085677581491367e+22
-_C_SI: float = 299792458.0
+from jax_nrsur7dq4_nn.constants import (
+    MTSUN_SI as _MTSUN_SI,
+    MPC_SI as _MPC_SI,
+    C_SI as _C_SI,
+    MSUN_SI as _MSUN_SI,
+)
 
 
 def _tukey_window(N: int, alpha: float) -> np.ndarray:
@@ -587,7 +589,7 @@ class JAXGravitationalWaveTransient:
         if spin_remap_backend == "newton" and geometric_model is None:
             geometric_model = NRSur7dq4NNModelGeometric()
 
-        solar_mass_kg = 1.988409870698050731911960804878414216e30
+        solar_mass_kg = _MSUN_SI
 
         df = posterior_df
         n = len(df)

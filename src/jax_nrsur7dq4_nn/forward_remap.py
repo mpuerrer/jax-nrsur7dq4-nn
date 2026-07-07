@@ -30,9 +30,7 @@ from jaxtyping import Array
 from jax_nrsur7dq4_nn.fref import _safe_inspiral_range
 from jax_nrsur7dq4_nn.model import NRSur7dq4NNModelGeometric
 from jax_nrsur7dq4_nn.nn_forward import piece_mlp_forward
-
-
-_MTSUN_SI: float = 4.925491025543576e-06
+from jax_nrsur7dq4_nn.constants import MTSUN_SI as _MTSUN_SI
 
 
 # ── Building blocks ──────────────────────────────────────────────────────

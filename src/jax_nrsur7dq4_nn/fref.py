@@ -33,8 +33,8 @@ if TYPE_CHECKING:
 
 # ── Constants ────────────────────────────────────────────────────────────
 
-MTSUN_SI: float = 4.925491025543576e-06
-"""G * M_sun / c^3 in seconds — converts solar masses to geometric time."""
+# Re-exported from jax_nrsur7dq4_nn.constants (single source of truth, LAL-consistent).
+from jax_nrsur7dq4_nn.constants import MTSUN_SI as MTSUN_SI  # noqa: E402,F401
 
 
 # ── Exceptions ───────────────────────────────────────────────────────────

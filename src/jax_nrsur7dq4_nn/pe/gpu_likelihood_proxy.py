@@ -26,8 +26,7 @@ from typing import Any
 import bilby
 import numpy as np
 
-
-_SOLAR_MASS_KG = 1.988409870698050731911960804878414216e30
+from jax_nrsur7dq4_nn.constants import MSUN_SI as _SOLAR_MASS_KG
 
 
 def _bilby_dict_to_paramvec_t0(

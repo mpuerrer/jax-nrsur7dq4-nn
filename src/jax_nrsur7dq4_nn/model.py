@@ -47,14 +47,12 @@ from jax_nrsur7dq4_nn.spline import (
 
 # ── Physical constants ────────────────────────────────────────────────────
 
-_MTSUN_SI: float = 4.925491025543576e-06
-"""G * M_sun / c^3 in seconds — converts solar masses to seconds."""
-
-_MPC_SI: float = 3.085677581491367e+22
-"""Metres per megaparsec."""
-
-_C_SI: float = 299792458.0
-"""Speed of light in m/s."""
+# Sourced from jax_nrsur7dq4_nn.constants (single source of truth, LAL-consistent).
+from jax_nrsur7dq4_nn.constants import (  # noqa: E402
+    MTSUN_SI as _MTSUN_SI,
+    MPC_SI as _MPC_SI,
+    C_SI as _C_SI,
+)
 
 
 # Canonical mode ordering used throughout assembly

@@ -20,8 +20,7 @@ import numpy as np
 
 from jax_nrsur7dq4_nn.fref import WaveformDomainError
 
-# G M_sun / c^3 in seconds.
-_MTSUN_SI: float = 4.925491025543576e-06
+from jax_nrsur7dq4_nn.constants import MTSUN_SI as _MTSUN_SI
 
 
 def find_input_spins_gwsur(
