@@ -40,12 +40,24 @@ def _power_stack(z: Array, max_pow: int) -> Array:
 
     Index mapping: result[k + max_pow] = z^k.
     max_pow is a static Python int (determined by ell at trace time).
+
+    ``z`` can legitimately be exactly zero: for an identity rotor (rb = 0) or a
+    180-degree in-plane rotation (ra = 0), the Cayley-Klein parameter vanishes.
+    The negative powers ``z^-k`` are then undefined, but the Wigner-D formula
+    only ever multiplies them by compensating ``|z|^2`` factors that vanish at
+    least as fast, so the true matrix element is finite (zero).  We therefore
+    define ``z^-k := 0`` at ``z = 0``; the ``jnp.where`` guards ``1/z`` so both
+    the value and its gradient stay finite (naive ``1/0`` gives NaN — complex
+    division by zero is ``nan+nanj`` — which would poison ``nan * 0``).
     """
     N = z.shape[0]
     ones = jnp.ones((1, N), dtype=z.dtype)
     z_rep = jnp.broadcast_to(z[None, :], (max_pow, N))
     pos = jnp.concatenate([ones, jnp.cumprod(z_rep, axis=0)], axis=0)  # (max_pow+1, N)
-    inv_rep = jnp.broadcast_to((1.0 / z)[None, :], (max_pow, N))
+    is_zero = z == 0
+    safe_z = jnp.where(is_zero, jnp.ones_like(z), z)
+    inv = jnp.where(is_zero, jnp.zeros_like(z), 1.0 / safe_z)
+    inv_rep = jnp.broadcast_to(inv[None, :], (max_pow, N))
     neg = jnp.flip(jnp.cumprod(inv_rep, axis=0), axis=0)              # (max_pow, N)
     return jnp.concatenate([neg, pos], axis=0)                         # (2*max_pow+1, N)
 
