@@ -150,8 +150,9 @@ class TestBilbySource:
 
 
 class TestLikelihoodAgreement:
+    @staticmethod
     @pytest.fixture(scope="class")
-    def bilby_setup(self, geo_model):
+    def bilby_setup(geo_model):
         from jax_nrsur7dq4_nn.pe.bilby_source import nrsur7dq4_nn_frequency_domain
 
         wfg = bilby.gw.WaveformGenerator(
