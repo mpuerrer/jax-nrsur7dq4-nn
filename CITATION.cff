@@ -23,6 +23,15 @@ authors:
 #   doi: "TBD"
 
 references:
+  - type: data
+    title: "NRSur7dq4_NN: trained neural-network weights for the JAX NRSur7dq4 surrogate"
+    authors:
+      - family-names: "Pürrer"
+        given-names: "Michael"
+        orcid: "https://orcid.org/0000-0002-3329-9788"
+    doi: "10.5281/zenodo.21177182"
+    url: "https://doi.org/10.5281/zenodo.21177182"
+    notes: "Concept DOI; resolves to the latest version of the weights dataset."
   - type: article
     title: "Surrogate models for precessing binary black hole simulations with unequal masses"
     authors:

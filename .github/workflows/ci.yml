@@ -41,19 +41,30 @@ jobs:
       # variables -> Actions -> Variables) to the download URL to run them.
       # If unset, weight-dependent tests skip and the run still validates
       # install / imports / collection.
+      #
+      # We fetch the 221 MB weights on a single Python version only: numerical
+      # results depend on the numpy/JAX versions, not the CPython minor, so one
+      # numerical run suffices. 3.10/3.11 stay install/import/collection guards
+      # (weight-dependent tests skip there).
       - name: Cache model weights
-        if: vars.WEIGHTS_URL != ''
+        if: vars.WEIGHTS_URL != '' && matrix.python-version == '3.12'
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.weights
           key: weights-${{ runner.os }}-v1
       - name: Fetch model weights
-        if: vars.WEIGHTS_URL != ''
+        if: vars.WEIGHTS_URL != '' && matrix.python-version == '3.12'
         run: |
           mkdir -p "$(dirname "$JAX_NRSUR7DQ4_NN_H5")"
           if [ ! -f "$JAX_NRSUR7DQ4_NN_H5" ]; then
             curl -fsSL "${{ vars.WEIGHTS_URL }}" -o "$JAX_NRSUR7DQ4_NN_H5"
           fi
+          # Verify integrity on both fresh downloads and cache restores: a
+          # truncated file cached under the key above would otherwise be reused
+          # forever. On mismatch, delete it (so the post-job cache save does not
+          # persist corruption) and fail the job.
+          echo "d6a2b5c41764c35660c1384401eb4121  $JAX_NRSUR7DQ4_NN_H5" | md5sum -c - \
+            || { rm -f "$JAX_NRSUR7DQ4_NN_H5"; exit 1; }
 
       - name: Run tests
         run: pytest -q

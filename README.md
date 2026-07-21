@@ -46,8 +46,9 @@ import jax.numpy as jnp
 import equinox as eqx
 from jax_nrsur7dq4_nn import NRSur7dq4NNModel
 
-# Load model (downloads weights on first run, caches in ~/.jax_nrsur7dq4_nn/)
-# Returns waveform on a physical time grid in SI strain units.
+# Load model (weights resolved from JAX_NRSUR7DQ4_NN_H5 or ~/.jax_nrsur7dq4_nn/;
+# see "Model weights" below). Returns waveform on a physical time grid in SI
+# strain units.
 model = NRSur7dq4NNModel(M_total_Msun=60.0, dist_mpc=400.0)
 
 # Single waveform: params = [q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz]
@@ -173,8 +174,11 @@ cd jax-nrsur7dq4-nn
 pip install -e ".[dev]"
 ```
 
-**Model weights.** The trained weights (`NRSur7dq4_NN.h5`) are distributed
-separately (via Zenodo), not in git. Point the library at them with either:
+**Model weights.** The trained weights (`NRSur7dq4_NN.h5`, ~221 MB) are
+distributed separately, not in git, via Zenodo:
+[10.5281/zenodo.21177182](https://doi.org/10.5281/zenodo.21177182) (concept DOI,
+resolves to the latest version). Download the file, then point the library at it
+with either:
 
 ```bash
 export JAX_NRSUR7DQ4_NN_H5=/path/to/NRSur7dq4_NN.h5
