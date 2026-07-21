@@ -46,7 +46,14 @@ GOLDEN_PATH = os.path.join(_HERE, "golden", "waveform_golden.npz")
 
 # Relative tolerance on max|Δ| / max|expected|.  ATOL guards arrays whose
 # expected max is ~0.  See module docstring on why this is not exact equality.
-RTOL = 1e-5
+#
+# Every stored piece is float32/complex64 (the dynamics pieces are computed in
+# float64 but downcast for storage).  These drift at the last bits when float32
+# matmuls reduce in a different order on a different BLAS build / JAX release —
+# the CI Linux/OpenBLAS run differs from the macOS/Accelerate machine that
+# generated the golden.  5e-5 clears the observed ~1.05e-5 cross-BLAS drift with
+# headroom while staying far tighter than a real regression (O(1e-3) or larger).
+RTOL = 5e-5
 ATOL = 1e-8
 
 
