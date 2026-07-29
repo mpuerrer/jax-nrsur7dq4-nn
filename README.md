@@ -233,9 +233,20 @@ ruff check src tests
 
 ## Citation
 
-If you use this package, please cite [paper TBD] and the original NRSur7dq4 model:
+If you use this package, please cite the accompanying paper and the original
+NRSur7dq4 model:
 
 ```bibtex
+@article{Purrer:2026wgp,
+    author = {P{\"u}rrer, Michael and Girish, Ashwin and Thomas, Lucy M. and Field, Scott E. and Varma, Vijay},
+    title = "{Fast, accurate, and differentiable: a neural-network surrogate for NRSur7dq4 precessing binary black hole waveforms}",
+    eprint = "2607.24960",
+    archivePrefix = "arXiv",
+    primaryClass = "gr-qc",
+    month = "7",
+    year = "2026"
+}
+
 @article{Varma:2019csw,
     author = "Varma, Vijay and Field, Scott E. and Scheel, Mark A. and Blackman, Jonathan and Gerosa, Davide and Stein, Leo C. and Kidder, Lawrence E. and Pfeiffer, Harald P.",
     title = "{Surrogate models for precessing binary black hole simulations with unequal masses}",
@@ -249,6 +260,9 @@ If you use this package, please cite [paper TBD] and the original NRSur7dq4 mode
     year = "2019"
 }
 ```
+
+Please also cite the model weights archived on Zenodo:
+[10.5281/zenodo.21177182](https://doi.org/10.5281/zenodo.21177182).
 
 ## Acknowledgements
 

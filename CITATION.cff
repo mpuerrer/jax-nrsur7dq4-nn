@@ -10,17 +10,27 @@ authors:
     given-names: "Michael"
     orcid: "https://orcid.org/0000-0002-3329-9788"
 
-# TODO (revisit at paper time): once the accompanying paper is published,
-# fill in `preferred-citation` with its authors, title, journal/DOI, and year
-# so that "Cite this repository" points at the paper rather than the software.
-# preferred-citation:
-#   type: article
-#   title: "TBD"
-#   authors:
-#     - family-names: "Pürrer"
-#       given-names: "Michael"
-#   year: 2026
-#   doi: "TBD"
+preferred-citation:
+  type: article
+  title: "Fast, accurate, and differentiable: a neural-network surrogate for NRSur7dq4 precessing binary black hole waveforms"
+  authors:
+    - family-names: "Pürrer"
+      given-names: "Michael"
+      orcid: "https://orcid.org/0000-0002-3329-9788"
+    - family-names: "Girish"
+      given-names: "Ashwin"
+    - family-names: "Thomas"
+      given-names: "Lucy M."
+    - family-names: "Field"
+      given-names: "Scott E."
+    - family-names: "Varma"
+      given-names: "Vijay"
+  year: 2026
+  url: "https://arxiv.org/abs/2607.24960"
+  identifiers:
+    - type: other
+      value: "arXiv:2607.24960"
+      description: "arXiv preprint"
 
 references:
   - type: data
