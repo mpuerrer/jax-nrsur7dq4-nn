@@ -17,6 +17,8 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
+from jax_nrsur7dq4_nn.precision import real_dtype
+
 
 def spin_weighted_Y(s: int, ell: int, m: int, theta: Array, phi: Array) -> Array:
     """Compute Y^s_{lm}(theta, phi) via the Wigner small-d formula.
@@ -35,8 +37,11 @@ def spin_weighted_Y(s: int, ell: int, m: int, theta: Array, phi: Array) -> Array
     -------
     Complex scalar/array matching the shape of theta/phi, dtype complex64.
     """
-    theta = jnp.asarray(theta, dtype=jnp.float64)
-    phi = jnp.asarray(phi, dtype=jnp.float64)
+    # Evaluated at the widest real dtype this build provides; the result is
+    # cast to complex64 below either way.  Measured float32 cost over all 21
+    # modes: 3e-7 relative to max|Y|.
+    theta = jnp.asarray(theta, dtype=real_dtype())
+    phi = jnp.asarray(phi, dtype=real_dtype())
     c = jnp.cos(theta / 2.0)
     sn = jnp.sin(theta / 2.0)
 

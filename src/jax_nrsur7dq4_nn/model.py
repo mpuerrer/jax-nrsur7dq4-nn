@@ -38,7 +38,10 @@ from jax_nrsur7dq4_nn.nn_forward import (
     stacked_piece_mlp_forward,
     tcmlp_forward,
 )
+from jax_nrsur7dq4_nn.precision import real_dtype
 from jax_nrsur7dq4_nn.spline import (
+    SplineFactor,
+    _apply_spline_factor,
     _build_spline_coeffs,
     _eval_spline,
     interpolate_to_grid,
@@ -96,9 +99,10 @@ def _group_pieces_by_arch(
 
 
 def _shift_orbphase_to_tref(
-    orbphase64: Float[Array, " T"],
+    orbphase: Float[Array, " T"],
     t_native: Float[Array, " T"],
     t_ref: float | Array,
+    factor: SplineFactor | None = None,
 ) -> Float[Array, " T"]:
     """Shift orbphase so that ``orbphase(t_ref) = 0``.
 
@@ -107,16 +111,22 @@ def _shift_orbphase_to_tref(
     is what makes the resulting inertial-frame modes agree with NRSur7dq4
     mode-by-mode.
     """
-    coeffs = _build_spline_coeffs(t_native, orbphase64)
-    t_ref_arr = jnp.atleast_1d(jnp.asarray(t_ref, dtype=jnp.float64))
-    phi_at_tref = _eval_spline(t_ref_arr, t_native, orbphase64, coeffs)[0]
-    return orbphase64 - phi_at_tref
+    if factor is None:
+        coeffs, h = _build_spline_coeffs(t_native, orbphase), None
+    else:
+        coeffs, h = _apply_spline_factor(factor, orbphase), factor.h
+    t_ref_arr = jnp.atleast_1d(jnp.asarray(t_ref, dtype=orbphase.dtype))
+    phi_at_tref = _eval_spline(
+        t_ref_arr, t_native, orbphase, coeffs, h_grid=h,
+    )[0]
+    return orbphase - phi_at_tref
 
 
 def _shift_quat_to_tref(
     quat: Float[Array, "4 T"],
     t_native: Float[Array, " T"],
     t_ref: float | Array,
+    factor: SplineFactor | None = None,
 ) -> Float[Array, "4 T"]:
     """Apply ``q_new(t) = q(t_ref)⁻¹ ⊗ q(t)`` so ``q_new(t_ref) = identity``.
 
@@ -129,22 +139,33 @@ def _shift_quat_to_tref(
     realigns every Cayley-Klein rotation so the inertial modes come out in
     the ``t_ref``-aligned frame.
     """
-    # Normalise (per-column).  All of this happens in float64 to keep the
-    # frame rotation as close to a no-op as possible for non-precessing
-    # configurations where the NN's quaternion is already ~identity with
-    # ~1e-4 float32 residuals.
-    quat64 = quat.astype(jnp.float64)
-    norm = jnp.sqrt(jnp.sum(quat64 * quat64, axis=0, keepdims=True))
-    quat_n = quat64 / jnp.maximum(norm, 1e-12)
+    # Normalise (per-column) at the widest real dtype this build provides.
+    # Under x64 this is float64 and bit-for-bit what it always was; under
+    # x64-off it is float32, which is honest -- the old `.astype(jnp.float64)`
+    # was a silent no-op there.  float32 is enough: ||q||^2 - 1 is immediately
+    # re-added to 1 and never used on its own, so sqrt(1 + d) is good to <=1
+    # ulp for every d, and the measured end-to-end cost of this function at
+    # float32 is a frame-rotation error of 4e-9 rad (aligned spin) to 2.4e-7
+    # rad (strong precession).
+    dtype = real_dtype()
+    quat_hi = quat.astype(dtype)
+    norm = jnp.sqrt(jnp.sum(quat_hi * quat_hi, axis=0, keepdims=True))
+    quat_n = quat_hi / jnp.maximum(norm, 1e-12)
 
-    # Spline-interpolate each component at t_ref (float64)
-    t_ref_arr = jnp.atleast_1d(jnp.asarray(t_ref, dtype=jnp.float64))
-    q_ref_parts = []
-    for i in range(4):
-        yi = quat_n[i]
-        c = _build_spline_coeffs(t_native, yi)
-        q_ref_parts.append(_eval_spline(t_ref_arr, t_native, yi, c)[0])
-    q_ref = jnp.stack(q_ref_parts)
+    # Spline-interpolate each component at t_ref
+    t_ref_arr = jnp.atleast_1d(jnp.asarray(t_ref, dtype=dtype))
+    if factor is None:
+        coeffs4 = jnp.stack(
+            [_build_spline_coeffs(t_native, quat_n[i]) for i in range(4)]
+        )
+        h = None
+    else:
+        # All four components in one matmul.
+        coeffs4, h = _apply_spline_factor(factor, quat_n), factor.h
+    q_ref = jnp.stack([
+        _eval_spline(t_ref_arr, t_native, quat_n[i], coeffs4[i], h_grid=h)[0]
+        for i in range(4)
+    ])
     q_ref = q_ref / jnp.maximum(jnp.linalg.norm(q_ref), 1e-12)
 
     # Unit-quaternion inverse = conjugate: (w, -x, -y, -z)
@@ -160,7 +181,7 @@ def _shift_quat_to_tref(
     # produces the rotation to a new inertial frame aligned with the
     # co-precessing frame at t_ref, i.e. q_new(t_ref) = I as required by
     # NRSur7dq4's dynamics_sur(t_ref=...).
-    w2, x2, y2, z2 = quat64[0], quat64[1], quat64[2], quat64[3]
+    w2, x2, y2, z2 = quat_hi[0], quat_hi[1], quat_hi[2], quat_hi[3]
     w = w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2
     x = w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2
     y = w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2
@@ -301,28 +322,100 @@ class TCMLPWeights(eqx.Module):
         )
 
 
+def _real_table(arr: Any, name: str) -> np.ndarray:
+    """Return a Wigner table as real float64, checking it really is real.
+
+    The shipped HDF5 stores ``wcoef`` and ``poly`` as real float64 (verified:
+    ``max|imag| == 0`` exactly for ell = 2, 3, 4).  Keeping them real means the
+    per-rho contraction in :func:`~jax_nrsur7dq4_nn.assembly.wigner_D_matrix`
+    is a real table against a complex stack rather than complex against
+    complex, and it removes a ``complex128`` request that an x64-off build
+    would silently truncate.
+    """
+    a = np.asarray(arr)
+    if np.iscomplexobj(a):
+        if np.abs(a.imag).max() != 0.0:
+            raise ValueError(
+                f"Wigner table '{name}' has a non-zero imaginary part "
+                f"(max |imag| = {np.abs(a.imag).max():.3e}); the non-negative-"
+                "exponent Wigner-D form assumes real coefficient tables."
+            )
+        a = a.real
+    return np.ascontiguousarray(a, dtype=np.float64)
+
+
 class WignerTable(eqx.Module):
-    """Precomputed Wigner-D polynomial tables for one ell value."""
-    ra_idx: Array      # (dim, dim) int32 — ra_exp + max_pow (pre-shifted)
-    rb_idx: Array      # (dim, dim) int32
-    araSq_idx: Array   # (dim,) int32
-    wcoef: Array       # (dim, dim) complex128
-    poly: Array        # (dim, dim, max_rho) complex128
+    """Precomputed Wigner-D polynomial tables for one ell value.
+
+    Stored in the *non-negative exponent* form that
+    :func:`~jax_nrsur7dq4_nn.assembly.wigner_D_matrix` consumes.  The HDF5
+    ships the raw Boyle-formula exponents ``ra_exp``, ``rb_exp`` (both
+    reaching ±2*ell) and ``araSq_exp``; :meth:`from_table_dict` folds them
+    together with the polynomial index rho into four exponents that are
+    non-negative everywhere the polynomial coefficient is non-zero, so the
+    runtime never needs a reciprocal.  See ``wigner_D_matrix`` for the algebra
+    and for why it matters in float32.
+    """
+    ra_idx: Array        # (dim, dim, max_rho) int32 — exponent of ra
+    ra_conj_idx: Array   # (dim, dim, max_rho) int32 — exponent of conj(ra)
+    rb_idx: Array        # (dim, dim, max_rho) int32 — exponent of rb
+    rb_conj_idx: Array   # (dim, dim, max_rho) int32 — exponent of conj(rb)
+    wcoef: Array         # (dim, dim) real
+    poly: Array          # (dim, dim, max_rho) real
     max_pow: int = eqx.field(static=True)   # = 2*ell
     max_rho: int = eqx.field(static=True)
 
     @classmethod
     def from_table_dict(cls, tbl: dict[str, Any]) -> "WignerTable":
         max_pow = int(tbl["max_pow"])
-        poly = np.array(tbl["poly"], dtype=np.float64)
+        wcoef = _real_table(tbl["wcoef"], "wcoef")        # (dim, dim)
+        poly = _real_table(tbl["poly"], "poly")           # (dim, dim, max_rho)
+        max_rho = int(poly.shape[2])
+
+        # Boyle term:  wcoef * ra^a * rb^b * |ra|^(2g) * poly[rho] * R^rho,
+        # with R = |rb|^2 / |ra|^2.  Using |z|^2 = z * conj(z) this is exactly
+        #
+        #   ra^(a+g-rho) * conj(ra)^(g-rho) * rb^(b+rho) * conj(rb)^rho
+        #
+        # which has no negative powers, hence no 1e69 * 1e-139 cancellation to
+        # do in float32.  Build the four exponent tables here, once, in numpy.
+        a = np.asarray(tbl["ra_exp"], dtype=np.int64)[:, :, None]   # (dim, dim, 1)
+        b = np.asarray(tbl["rb_exp"], dtype=np.int64)[:, :, None]
+        g = np.asarray(tbl["araSq_exp"], dtype=np.int64)[:, None, None]  # (dim,1,1)
+        rho = np.arange(max_rho, dtype=np.int64)[None, None, :]
+        shape = (poly.shape[0], poly.shape[1], max_rho)
+        exps = [np.broadcast_to(e, shape) for e in
+                (a + g - rho, g - rho, b + rho, rho + 0 * b)]
+
+        # The identity only holds term by term, so the exponents need only be
+        # valid where the term contributes.  Check that, loudly: it is the one
+        # assumption this formulation rests on, and it is a property of the
+        # shipped tables rather than something the code can enforce.
+        contributes = poly != 0
+        for name, e in zip(("ra", "conj(ra)", "rb", "conj(rb)"), exps):
+            bad = contributes & ((e < 0) | (e > max_pow))
+            if bad.any():
+                raise ValueError(
+                    f"Wigner table (ell={max_pow // 2}): exponent of {name} is "
+                    f"outside [0, {max_pow}] at {int(bad.sum())} contributing "
+                    f"entries (min {int(e[bad].min())}, max {int(e[bad].max())}). "
+                    "The non-negative-exponent Wigner-D form does not apply to "
+                    "these tables."
+                )
+        # Where poly == 0 the exponent can be negative; clip so the gather
+        # stays in range.  Those slots are multiplied by an exact 0 and every
+        # entry of the power stacks is finite, so the clip cannot leak a value.
+        idx = [jnp.asarray(np.clip(e, 0, max_pow), dtype=jnp.int32) for e in exps]
+
         return cls(
-            ra_idx=jnp.array(tbl["ra_exp"] + max_pow, dtype=jnp.int32),
-            rb_idx=jnp.array(tbl["rb_exp"] + max_pow, dtype=jnp.int32),
-            araSq_idx=jnp.array(tbl["araSq_exp"], dtype=jnp.int32),
-            wcoef=jnp.array(tbl["wcoef"], dtype=jnp.complex128),
-            poly=jnp.array(poly, dtype=jnp.complex128),
+            ra_idx=idx[0],
+            ra_conj_idx=idx[1],
+            rb_idx=idx[2],
+            rb_conj_idx=idx[3],
+            wcoef=jnp.asarray(wcoef, dtype=real_dtype()),
+            poly=jnp.asarray(poly, dtype=real_dtype()),
             max_pow=max_pow,
-            max_rho=int(poly.shape[2]),
+            max_rho=max_rho,
         )
 
 
@@ -349,14 +442,19 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
     """
 
     # Normalisation bounds loaded from HDF5
-    param_min: Array        # (7,) float64
-    param_max: Array        # (7,) float64
+    param_min: Array        # (7,) real_dtype()
+    param_max: Array        # (7,) real_dtype()
 
     # Native NRSur7dq4 time grid (230 points)
-    t_native: Array         # (230,) float64
+    t_native: Array         # (230,) real_dtype()
+
+    # Grid-only cubic-spline precomputation for t_native.  The spline matrix
+    # depends on the time grid alone, so it is inverted once here (in NumPy
+    # float64) instead of solved on every forward call; see SplineFactor.
+    spline_factor: SplineFactor
 
     # Precomputed omega-integration matrix: orbphase = omega @ phase_matrix.T
-    phase_matrix: Array     # (230, 230) float64
+    phase_matrix: Array     # (230, 230) real_dtype()
 
     # Wigner-D tables for ell = 2, 3, 4
     wigner_ell2: WignerTable
@@ -402,10 +500,16 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         data = load_all(h5path)
 
         # ── Normalisation and grids ────────────────────────────────────
-        self.param_min = jnp.array(data["param_min"], dtype=jnp.float64)
-        self.param_max = jnp.array(data["param_max"], dtype=jnp.float64)
-        self.t_native = jnp.array(data["t_grid"], dtype=jnp.float64)
-        self.phase_matrix = jnp.array(data["phase_matrix"], dtype=jnp.float64)
+        # Loaded at the widest real dtype this build provides (float64 with
+        # jax_enable_x64, float32 without) -- an explicit choice, not an
+        # x64-dependent `.astype(jnp.float64)` that silently becomes a no-op.
+        self.param_min = jnp.asarray(data["param_min"], dtype=real_dtype())
+        self.param_max = jnp.asarray(data["param_max"], dtype=real_dtype())
+        self.t_native = jnp.asarray(data["t_grid"], dtype=real_dtype())
+        self.phase_matrix = jnp.asarray(data["phase_matrix"], dtype=real_dtype())
+        # Built from the raw float64 HDF5 grid, not from self.t_native, which
+        # without x64 is a float32 copy (see SplineFactor.from_grid).
+        self.spline_factor = SplineFactor.from_grid(data["t_grid"])
 
         # ── Wigner tables ──────────────────────────────────────────────
         self.wigner_ell2 = WignerTable.from_table_dict(data["wigner_tables"][2])
@@ -545,9 +649,9 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
             (T,) float32 — integrated orbital phase.
         """
         # 1. Normalise parameters to [-1, 1]
-        params64 = params.astype(jnp.float64)
+        params_hi = params.astype(real_dtype())
         params_norm = (
-            2.0 * (params64 - self.param_min) / (self.param_max - self.param_min) - 1.0
+            2.0 * (params_hi - self.param_min) / (self.param_max - self.param_min) - 1.0
         ).astype(jnp.float32)
 
         # 2. chiA and chiB
@@ -579,12 +683,12 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         omega = omega_out[0]
 
         # 4. Integrate omega → orbital phase, optionally shifted to zero at t_ref
-        orbphase64 = omega.astype(jnp.float64) @ self.phase_matrix.T
+        orbphase_hi = omega.astype(real_dtype()) @ self.phase_matrix.T
         if t_ref is not None:
-            orbphase64 = _shift_orbphase_to_tref(
-                orbphase64, self.t_native, t_ref,
+            orbphase_hi = _shift_orbphase_to_tref(
+                orbphase_hi, self.t_native, t_ref, self.spline_factor,
             )
-        orbphase = orbphase64.astype(jnp.float32)
+        orbphase = orbphase_hi.astype(jnp.float32)
 
         return {
             "t_native": self.t_native,
@@ -611,9 +715,9 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         projection -- there is no second code path that could drift.
         """
         # 1. Normalise parameters to [-1, 1] in float32
-        params64 = params.astype(jnp.float64)
+        params_hi = params.astype(real_dtype())
         params_norm = (
-            2.0 * (params64 - self.param_min) / (self.param_max - self.param_min) - 1.0
+            2.0 * (params_hi - self.param_min) / (self.param_max - self.param_min) - 1.0
         ).astype(jnp.float32)
 
         # 2. chiA and chiB (needed as spin_traj for omega).
@@ -660,7 +764,9 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
             self.quat.n_channels, self.quat.n_time,
         )  # (4, T)
         if t_ref is not None and anchor_frame_at_tref:
-            quat_out = _shift_quat_to_tref(quat_out, self.t_native, t_ref)
+            quat_out = _shift_quat_to_tref(
+                quat_out, self.t_native, t_ref, self.spline_factor,
+            )
 
         # 5. Integrate omega → orbital phase via precomputed linear operator
         #    orbphase[i] = integral of omega from t[0] to t[i].
@@ -669,12 +775,12 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         #    quat(t_ref)=identity.  The orbphase shift enters Wigner-D as
         #    per-mode e^{-imδ}; the quaternion right-multiplication (gated by
         #    anchor_frame_at_tref) is a rigid rotation of the inertial frame.
-        orbphase64 = omega.astype(jnp.float64) @ self.phase_matrix.T
+        orbphase_hi = omega.astype(real_dtype()) @ self.phase_matrix.T
         if t_ref is not None:
-            orbphase64 = _shift_orbphase_to_tref(
-                orbphase64, self.t_native, t_ref,
+            orbphase_hi = _shift_orbphase_to_tref(
+                orbphase_hi, self.t_native, t_ref, self.spline_factor,
             )
-        orbphase = orbphase64.astype(jnp.float32)  # (T,)
+        orbphase = orbphase_hi.astype(jnp.float32)  # (T,)
 
         # 6. Co-orbital modes → (21, T) complex — stacked banks (one batched
         #    matmul per layer per architecture bucket, in place of 21 GEMMs).
@@ -797,9 +903,10 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         # 9. Interpolate to requested time array
         h_both = jnp.stack([h_plus_nat, h_cross_nat], axis=0)  # (2, T)
         h_out = interpolate_to_grid(
-            t_out.astype(jnp.float64),
+            t_out.astype(real_dtype()),
             self.t_native,
-            h_both.astype(jnp.float64),
+            h_both.astype(real_dtype()),
+            self.spline_factor,
         )  # (2, M)
 
         return h_out[0].astype(jnp.float32), h_out[1].astype(jnp.float32)
@@ -916,7 +1023,7 @@ def generate_waveform(
         # else: f_low is below the starting frequency; use full native grid
 
     # Build output time grid in geometric units
-    t_out_M = jnp.arange(t_start_M, t_end_M, dt_M)
+    t_out_M = jnp.arange(t_start_M, t_end_M, dt_M, dtype=real_dtype())
 
     # Evaluate dimensionless strain
     hp_dim, hc_dim = model(t_out_M, params, inclination, phi_ref, t_ref=t_ref)
@@ -1001,7 +1108,7 @@ class NRSur7dq4NNModel(eqx.Module):
             else float(self._inner.t_native[0])
         )
         t_end_M = float(self._inner.t_native[-1])
-        self.t_out_M = jnp.arange(t_start_M, t_end_M, dt_M)
+        self.t_out_M = jnp.arange(t_start_M, t_end_M, dt_M, dtype=real_dtype())
 
     # ── Properties ────────────────────────────────────────────────────────
 
