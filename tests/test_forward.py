@@ -225,7 +225,7 @@ def test_wigner_D_unitary(model):
 
         D = wigner_D_matrix(
             jnp.array(ra), jnp.array(rb),
-            tbl.ra_idx, tbl.rb_idx, tbl.araSq_idx,
+            tbl.ra_idx, tbl.ra_conj_idx, tbl.rb_idx, tbl.rb_conj_idx,
             tbl.wcoef, tbl.poly, tbl.max_pow,
         )  # (1, dim, dim)
         D_mat = np.array(D[0])  # (dim, dim)

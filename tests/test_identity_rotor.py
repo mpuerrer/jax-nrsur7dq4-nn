@@ -2,15 +2,28 @@
 Regression test for the identity-rotor NaN.
 
 An exactly-identity rotor ``q = (1, 0, 0, 0)`` with ``orbphase = 0`` yields
-Cayley-Klein parameters ``ra = 1``, ``rb = 0``.  The Wigner-D formula needs
-negative powers of ``rb``; before the fix those were computed as ``1/0`` (a
-complex NaN), which multiplied the compensating zero factors into ``nan * 0``
-and destroyed the whole rotation (30 / 63 / 108 NaNs for ell = 2 / 3 / 4).
+Cayley-Klein parameters ``ra = 1``, ``rb = 0``.  At the identity rotor the
+rotation is a no-op, so the Wigner-D matrix must be the identity and
+``rotate_modes`` must return its input unchanged.  That is the physics these
+tests protect.
 
-At the identity rotor the rotation is a no-op, so the Wigner-D matrix must be
-the identity and ``rotate_modes`` must return its input unchanged.  The NN
-never emits an *exactly* identity quaternion, so this edge case does not show
-up in the full-model tests — hence a dedicated regression here.
+Two distinct bugs have broken it.  Both came from the same source: the raw
+Boyle formula uses *negative* powers of ``rb``, paired with compensating
+``|rb|^2`` factors that vanish at the same rate.
+
+* ``rb = 0`` exactly gave ``1/0`` (a complex NaN), and ``nan * 0`` destroyed
+  the whole rotation (30 / 63 / 108 NaNs for ell = 2 / 3 / 4).  That was
+  patched by defining ``rb^-k := 0`` at ``rb = 0``.
+* The patch could not fire for ``rb`` merely *tiny*: at the |rb| ~ 2e-9 a
+  near-aligned-spin binary actually produces, ``rb^-8 ~ 1e69`` overflows
+  float32 while the compensating factor ``~5e-139`` underflows it, and
+  ``inf * 0`` is NaN again.  ``wigner_D_matrix`` now evaluates the formula in
+  a rearranged, non-negative-exponent form in which neither factor exists, so
+  there is nothing left to cancel and nothing left to guard.
+
+The near-identity rotor is not an exotic edge case: ``_shift_quat_to_tref``
+manufactures one on purpose (it anchors ``q(t_ref) = identity``), and an
+aligned-spin binary is within 2e-9 of one for its whole inspiral.
 """
 
 from __future__ import annotations
@@ -21,7 +34,7 @@ import jax.numpy as jnp
 
 from jax_nrsur7dq4_nn.assembly import (
     _cayley_klein,
-    _power_stack,
+    _nonneg_power_stack,
     rotate_modes,
     wigner_D_matrix,
 )
@@ -32,13 +45,22 @@ def _identity_quat(T: int) -> jnp.ndarray:
 
 
 def test_power_stack_zero_is_finite():
-    """Negative powers of an exactly-zero Cayley-Klein parameter are 0, not NaN."""
-    stack = np.asarray(_power_stack(jnp.zeros(1, dtype=jnp.complex128), 4))
+    """Powers of an exactly-zero Cayley-Klein parameter are finite, not NaN.
+
+    Replaces an earlier version of this test that asserted the *negative*
+    power rows of ``_power_stack`` were exactly zero at z = 0.  Those rows no
+    longer exist: the Wigner-D formula is evaluated with non-negative
+    exponents only, so there is no ``1/z`` to guard.  What the old test was
+    really protecting -- identity rotor gives a finite identity matrix -- is
+    asserted directly by ``test_wigner_D_identity_rotor`` below, and now holds
+    by construction rather than by a ``jnp.where`` that a merely-tiny z could
+    slip past.
+    """
+    stack = np.asarray(_nonneg_power_stack(jnp.zeros(1, dtype=jnp.complex64), 4))
     assert np.isfinite(stack).all()
-    # k = -4..-1 are the first four rows; they must be exactly zero.
-    np.testing.assert_array_equal(stack[:4].ravel(), np.zeros(4))
-    # k = 0 is 1, k = +1..+4 are 0^k = 0.
-    assert stack[4] == 1.0
+    # k = 0 is 1 (empty product), k = 1..4 are 0^k = 0.
+    assert stack[0] == 1.0
+    np.testing.assert_array_equal(stack[1:].ravel(), np.zeros(4))
 
 
 def test_cayley_klein_identity():
@@ -58,7 +80,7 @@ def test_wigner_D_identity_rotor(model):
         D = np.asarray(
             wigner_D_matrix(
                 ra, rb,
-                tbl.ra_idx, tbl.rb_idx, tbl.araSq_idx,
+                tbl.ra_idx, tbl.ra_conj_idx, tbl.rb_idx, tbl.rb_conj_idx,
                 tbl.wcoef, tbl.poly, tbl.max_pow,
             )
         )[0]
