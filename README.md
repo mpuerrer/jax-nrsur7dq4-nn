@@ -14,6 +14,8 @@ bilby-compatible waveform sources, plus a GPU-resident likelihood server that
 lets a CPU-driven [bilby](https://github.com/bilby-dev/bilby) sampler offload
 batched waveform and log-likelihood evaluation to a shared GPU.
 
+Please see the [paper](https://arxiv.org/abs/2607.24960) for details.
+
 ## Features
 
 - Full precessing waveform: orbital phase, quaternion frame, co-orbital modes (ℓ=2..4)
