@@ -12,6 +12,11 @@ TD->FD conditioning is identical for both sources, so
 
 is the waveform difference alone, at the same theta and the same sampled phase.
 Its spread is what cross-model importance sampling sees: weights exp(-Delta).
+The points here are independent perturbations of the injection, which at SNR 25
+fall well below the likelihood peak (the script prints how far); away from the
+peak a small waveform difference enters Delta linearly through the residual.
+The n_eff/N printed is therefore only indicative; a real importance-sampling
+efficiency needs posterior samples.
 
 Run it against two checkouts to compare before/after a change, e.g.
 
@@ -83,6 +88,9 @@ def main() -> int:
     ap.add_argument("--n-points", type=int, default=30)
     ap.add_argument("--snr", type=float, default=25.0)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--scale", type=float, default=0.25,
+                    help="width of the point cloud around the injection (1 = masses 1%%, "
+                         "tilts 0.1 rad, ...); 0.25 keeps logL within a few nats of the peak")
     args = ap.parse_args()
 
     duration, fs, f_ref, f_min = 4.0, 2048.0, 20.0, 20.0
@@ -122,12 +130,12 @@ def main() -> int:
         pts = [dict(inj)]
         for _ in range(args.n_points):
             p = dict(inj)
-            p["mass_1"] *= 1 + 0.01 * rng.normal()
-            p["mass_2"] *= 1 + 0.01 * rng.normal()
+            p["mass_1"] *= 1 + 0.01 * args.scale * rng.normal()
+            p["mass_2"] *= 1 + 0.01 * args.scale * rng.normal()
             for k, s in (("a_1", 0.03), ("a_2", 0.05), ("tilt_1", 0.1), ("tilt_2", 0.15),
                          ("phi_12", 0.3), ("phi_jl", 0.3), ("theta_jn", 0.1), ("phase", 0.3),
                          ("psi", 0.1)):
-                p[k] += s * rng.normal()
+                p[k] += s * args.scale * rng.normal()
             p["a_1"], p["a_2"] = np.clip(p["a_1"], 0, 0.8), np.clip(p["a_2"], 0, 0.8)
             p["tilt_1"], p["tilt_2"] = np.clip(p["tilt_1"], 0.01, 3.13), np.clip(p["tilt_2"], 0.01, 3.13)
             pts.append(p)
@@ -138,8 +146,10 @@ def main() -> int:
                 lk.parameters.update(p)
                 logL[k].append(lk.log_likelihood_ratio())
         logL = {k: np.array(v) for k, v in logL.items()}
+        drop = logL["LAL"][0] - logL["LAL"]
         print(f"\n{name}: network SNR {args.snr:.0f}, {len(pts)} points "
-              f"(injection + {args.n_points}), logL_LAL at injection {logL['LAL'][0]:.1f}")
+              f"(injection + {args.n_points}), logL_LAL at injection {logL['LAL'][0]:.1f}; "
+              f"points below it by median {np.median(drop[1:]):.1f}, max {drop.max():.1f} nats")
         for k in ("NN gws", "NN newton"):
             d = logL[k] - logL["LAL"]
             ok = np.isfinite(d)
@@ -147,7 +157,7 @@ def main() -> int:
             n_eff = w.sum() ** 2 / (w * w).sum()
             print(f"  {k:<10s} Delta at injection {d[0]:+7.3f}   over points: mean {np.mean(d[ok]):+7.3f}"
                   f"  std {np.std(d[ok]):6.3f}  max|.| {np.max(np.abs(d[ok])):7.3f}"
-                  f"  IS efficiency n_eff/N {n_eff / ok.sum():.2f}  (failed {int((~ok).sum())})")
+                  f"  n_eff/N over these points {n_eff / ok.sum():.2f}  (failed {int((~ok).sum())})")
     return 0
 
 
