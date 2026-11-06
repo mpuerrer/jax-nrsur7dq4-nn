@@ -47,6 +47,10 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+# NRSur7dq4 omega fits for the reference-time rule (tools/export_nrsur7dq4_omega_fits.py)
+jax_nrsur7dq4_nn = ["data/*.npz"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"

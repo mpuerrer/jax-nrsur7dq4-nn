@@ -13,6 +13,8 @@ build/
 *.h5
 *.pt
 *.npz
+# packaged NRSur7dq4 omega fits (tools/export_nrsur7dq4_omega_fits.py)
+!src/jax_nrsur7dq4_nn/data/*.npz
 # ...except the committed waveform regression baseline.
 !tests/golden/waveform_golden.npz
 

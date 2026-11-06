@@ -28,10 +28,14 @@ values at f_ref:
     chi_eff, chi_p, phi_1, phi_2, reference_frequency
 (derived columns are regenerated via ``generate_spin_parameters``.)
 
-Note that ``phase`` itself is remapped: phase_tref is the orbital phase
-that makes ``(iota_tref, spins_at_tref, phase_tref)`` mutually consistent
-in the LAL source frame at the new f_ref.  The original sampling-frame
-phase is preserved in the diagnostic column ``phase_t0_remap``.
+Note that ``phase`` and ``psi`` are remapped too: phase_tref is the
+reference phase that makes ``(iota_tref, spins_at_tref, phase_tref)``
+mutually consistent in the LAL source frame at the new f_ref, and psi_tref
+compensates the rotation of the polarisation basis between the two source
+frames (their z axes are L(t0) and L(t_ref)). With both, the remapped sample
+reproduces the original detector strain without phase maximisation
+(``examples/diag_remap_round_trip.py``). The original values are preserved in
+the diagnostic columns ``phase_t0_remap`` and ``psi_t0_remap``.
 
 Diagnostic columns are added with a ``_remap`` suffix:
     t_ref_M_remap        — t_ref in units of M (gwsurrogate convention).
@@ -103,6 +107,49 @@ def _quat_R(q):
         [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
         [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
     ])
+
+
+def _rotate_spin(v, phase):
+    """Components of ``v`` in a frame rotated by ``+phase`` about z (gwsurrogate's rotate_spin)."""
+    import numpy as _np
+    c, s_ = _np.cos(phase), _np.sin(phase)
+    return _np.array([v[0] * c + v[1] * s_, -v[0] * s_ + v[1] * c, v[2]])
+
+
+def _polarisation_rotation(z_old, z_new, N):
+    """Signed angle about ``N`` from the polar unit vector of a source frame with
+    z axis ``z_old`` to that of one with z axis ``z_new`` (polarisation-basis
+    rotation; add to psi to keep the detector strain unchanged)."""
+    import numpy as _np
+
+    def e_theta(z):
+        e_phi = _np.cross(z, N)
+        e_phi = e_phi / _np.linalg.norm(e_phi)
+        return _np.cross(e_phi, N)
+    a, b = e_theta(z_old), e_theta(z_new)
+    return float(_np.arctan2(_np.dot(_np.cross(a, b), N), _np.dot(a, b)))
+
+
+def orientation_at_tref(iota_t0, phase_t0, q_ref, orbphase_at_tref):
+    """Inclination, reference phase and psi shift at t_ref for a t[0]-convention sample.
+
+    ``(iota_t0, phase_t0)`` place the line of sight in the LAL source frame at
+    t[0]; ``q_ref`` and ``orbphase_at_tref`` come from the forward remap.
+    Returns ``(iota_tref, phase_tref, dpsi)`` such that, with the remapped LAL
+    spins, ``(iota_tref, phase_tref)`` describe the same observer in the LAL
+    source frame at t_ref and ``psi + dpsi`` keeps the detector strain
+    unchanged.
+    """
+    import numpy as _np
+    N = _np.array([_np.sin(iota_t0) * _np.sin(phase_t0),
+                   _np.sin(iota_t0) * _np.cos(phase_t0), _np.cos(iota_t0)])
+    R_ref = _quat_R(q_ref)
+    N_lal = _rotate_spin(R_ref.T @ N, orbphase_at_tref)
+    iota_tref = float(_np.arccos(_np.clip(N_lal[2], -1.0, 1.0)))
+    phase_tref = float((0.5 * _np.pi - _np.arctan2(N_lal[1], N_lal[0])) % (2.0 * _np.pi))
+    z_hat = _np.array([0.0, 0.0, 1.0])
+    dpsi = _polarisation_rotation(z_hat, R_ref @ z_hat, N)
+    return iota_tref, phase_tref, dpsi
 
 
 def _cartesian_to_bilby_angles_row(
@@ -229,7 +276,7 @@ def main() -> int:
         out = forward_remap_t0_to_fref_gwsur_batch(
             dyn_sur, params, M_total, f_ref_Hz=args.f_ref_hz, progress=True,
         )
-    chiA = out["chiA_at_fref"]   # (N, 3) coprecessing-at-t_ref (L̂(t_ref) = ẑ)
+    chiA = out["chiA_at_fref"]   # (N, 3) LAL source frame at t_ref (L̂ = ẑ, n̂ = x̂)
     chiB = out["chiB_at_fref"]
     q_ref = np.asarray(out["q_ref"])                     # (N, 4)
     orbphase_at_tref = np.asarray(out["orbphase_at_tref"])  # (N,)
@@ -240,39 +287,37 @@ def main() -> int:
               "inspiral range (flagged in_range_remap=False)",
               file=sys.stderr)
 
-    # ── Step 3: build (iota_tref, phase_tref) consistent at t_ref ──────
+    # ── Step 3: build (iota_tref, phase_tref, psi_tref) consistent at t_ref ──
     #
-    # The Wvf2PE inverse requires (incl, spins, phase) all defined at the
-    # same instant.  At sampling time we have (iota_t0, spins_at_t0, phase_t0)
-    # — consistent at t[0].  After forward integration we have spins_at_tref
-    # in the L̂(t_ref)=ẑ frame, but iota and phase are NOT conserved between
-    # t[0] and t_ref under precession.  Rebuild them from the conserved N̂.
+    # The Wvf2PE inverse requires (incl, spins, phase) all defined at the same
+    # instant and in the same frame. The spins come back in the LAL source
+    # frame at t_ref (z = L(t_ref), x = separation vector). The line of sight
+    # is fixed in space; in the LAL source frame at sampling time (inertial at
+    # t[0], z = L(t0), x = separation at t0) it is
+    #     N = (sin iota_t0 sin phase_t0, sin iota_t0 cos phase_t0, cos iota_t0).
+    # Its components in the spin frame at t_ref are
+    #     N_lal = rotate_spin(R(q_ref)^T N, orbphase_at_tref),
+    # and iota_tref, phase_tref follow from the same LAL relation. Measuring
+    # the phase in the co-precessing frame instead (before this fix) offsets it
+    # by orbphase_at_tref.
     #
-    # In the LAL source frame at sampling time, line of sight is
-    #     N̂ = (sin iota_t0 · sin phase_t0,
-    #           sin iota_t0 · cos phase_t0,
-    #           cos iota_t0)
-    # in inertial-at-t[0] coordinates.  Rotating into the spin-output frame
-    # (coprecessing-at-t_ref) via q_ref⁻¹ gives N̂ there; iota_tref reads off
-    # its z-component, and phase_tref is determined by the LAL convention
-    # N̂ = (sin iota · sin phase, sin iota · cos phase, cos iota).
-    print("Computing iota_tref, phase_tref from q_ref and N̂ ...", file=sys.stderr)
-    sin_t0 = np.sin(iotas)
-    cos_t0 = np.cos(iotas)
+    # The polarisation basis of the waveform is tied to the source frame's z
+    # axis, which moves from L(t0) to L(t_ref). Keeping the detector strain
+    # unchanged needs psi_tref = psi_t0 + dpsi, with dpsi the signed angle about
+    # N from the polar unit vector of the t[0] frame to that of the t_ref frame.
+    # Verified on detector strain without phase maximisation in
+    # examples/diag_remap_round_trip.py.
+    print("Computing iota_tref, phase_tref, psi_tref from q_ref and N̂ ...", file=sys.stderr)
     phase_arr = posterior["phase"].to_numpy()
-    sin_p0 = np.sin(phase_arr)
-    cos_p0 = np.cos(phase_arr)
-    N_inertial = np.stack([sin_t0 * sin_p0, sin_t0 * cos_p0, cos_t0], axis=1)  # (N, 3)
+    psi_arr = posterior["psi"].to_numpy() if "psi" in posterior.columns else None
     iota_tref = np.full(n_samples, np.nan)
     phase_tref = np.full(n_samples, np.nan)
+    dpsi = np.full(n_samples, np.nan)
     for i in range(n_samples):
         if not in_range[i] or not np.all(np.isfinite(q_ref[i])):
             continue
-        N_coprec = _quat_R(q_ref[i]).T @ N_inertial[i]
-        iota_tref[i] = float(np.arccos(np.clip(N_coprec[2], -1.0, 1.0)))
-        phase_tref[i] = float((0.5 * np.pi
-                               - np.arctan2(N_coprec[1], N_coprec[0]))
-                              % (2.0 * np.pi))
+        iota_tref[i], phase_tref[i], dpsi[i] = orientation_at_tref(
+            iotas[i], phase_arr[i], q_ref[i], orbphase_at_tref[i])
 
     # ── Step 4: inverse to bilby angles at f_ref ───────────────────────
     print("Inverting to bilby angles at f_ref ...", file=sys.stderr)
@@ -319,6 +364,8 @@ def main() -> int:
     posterior["phi_jl"] = phi_jl_f
     posterior["theta_jn"] = theta_jn_f
     posterior["phase"] = phase_tref
+    if psi_arr is not None:
+        posterior["psi"] = (psi_arr + dpsi) % np.pi
     posterior["reference_frequency"] = float(args.f_ref_hz)
 
     # Drop derived spin columns so generate_all_bbh_parameters re-derives
@@ -343,6 +390,8 @@ def main() -> int:
     posterior["orbphase_at_tref_remap"] = orbphase_at_tref
     posterior["iota_tref_remap"] = iota_tref
     posterior["phase_t0_remap"] = phase_arr  # original phase at sampling f_ref
+    if psi_arr is not None:
+        posterior["psi_t0_remap"] = psi_arr  # original polarisation angle
     posterior["in_range_remap"] = in_range
 
     # ── Step 5: regenerate bilby-derived spin columns at f_ref ─────────

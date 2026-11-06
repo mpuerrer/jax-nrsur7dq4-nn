@@ -16,7 +16,6 @@ import pytest
 
 import jax.numpy as jnp
 
-from jax_nrsur7dq4_nn.fref import _omega_to_tref
 
 
 # ── Shared fixtures and constants ─────────────────────────────────────────
@@ -150,74 +149,44 @@ class TestFaceOnRotation:
         )
 
 
-# ── (4) gwsurrogate agreement at a shared t_ref ──────────────────────────
+# ── (4) gwsurrogate agreement in the f_ref convention ─────────────────────
 
 class TestGwsAgreement:
-    """When gwsurrogate is called with f_ref != None, JAX NN with matching
-    t_ref must agree to the NN training-residual level, much better than
-    the ~0.6 rad offset seen without the fix."""
+    """Spins given at f_ref (LAL convention): the gwsurrogate spin backend plus
+    the model's t_ref anchoring must reproduce gwsurrogate(f_ref) to the
+    network's accuracy, *without* phase maximisation. Before the fix of the
+    frame conventions the strongly precessing case was off by ~1e-2 in mismatch
+    (and by tens of degrees in the absolute phase for other conventions)."""
 
     @pytest.mark.parametrize(
         "q,chiA,chiB",
         [
             (1.5, np.array([0.0, 0.0, 0.3]), np.array([0.0, 0.0, -0.2])),
             (2.0, np.array([0.1, -0.1, 0.2]), np.array([-0.1, 0.1, -0.2])),
+            (3.5, np.array([0.7, 0.0, 0.3]), np.array([-0.1, 0.0, 0.2])),
         ],
-        ids=["aligned_q1p5", "precessing_q2p0"],
+        ids=["aligned_q1p5", "precessing_q2p0", "strong_precessing_q3p5"],
     )
-    def test_phase_offset_small(self, model, gws_sur, q, chiA, chiB):
-        params = jnp.array([q, *chiA, *chiB])
+    def test_fref_convention_matches_gws(self, model, gws_sur, q, chiA, chiB):
+        pytest.importorskip("scipy")
+        from jax_nrsur7dq4_nn.pe.spin_remap_gwsur import find_input_spins_gwsur
 
-        # Pick omega_ref in the inspiral and convert to t_ref via JAX's
-        # own omega(t).  Any small mismatch between JAX's and gwsurrogate's
-        # omega only enters as a tiny residual δ-shift, which is bounded
-        # by the NN training error.
-        dyn = model.get_dynamics(params)
-        idx_ref = 100
-        omega_ref = float(dyn["omega"][idx_ref])
-        t_ref_M = float(_omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref))
+        omega_ref = 0.022
+        M_sun = 60.0
+        f_ref_Hz = omega_ref / (np.pi * M_sun * 4.925491025543576e-06)
+        dyn_sur = gws_sur._sur_dimless.dynamics_sur
+        params, info = find_input_spins_gwsur(dyn_sur, q, chiA, chiB, f_ref_Hz, M_sun)
 
-        # gwsurrogate dimensionless call (M=1) so f_ref is in 1/M units:
-        # omega_ref = pi * f_ref  →  f_ref = omega_ref / pi.
-        f_ref_geom = omega_ref / np.pi
-        times = np.linspace(-4299.0, 100.0, 4096)
-        t_gws, h_gws_complex, _ = gws_sur(
-            q, chiA, chiB,
-            f_low=0.0, f_ref=float(f_ref_geom),
-            times=times,
-            units="dimensionless",
-            inclination=np.pi / 4, phi_ref=0.2,
-        )
-        hp_gws = h_gws_complex.real.astype(np.float64)
-        hc_gws = -h_gws_complex.imag.astype(np.float64)
-
-        t_jax = jnp.array(times)
-        hp_nn, hc_nn = model(
-            t_jax, params,
-            inclination=np.pi / 4, phi_ref=0.2, t_ref=t_ref_M,
-        )
-        hp_nn = np.array(hp_nn, dtype=np.float64)
-        hc_nn = np.array(hc_nn, dtype=np.float64)
-
-        h_nn = hp_nn + 1j * hc_nn
-        h_gws = hp_gws + 1j * hc_gws
+        times = np.arange(-4200.0, 90.0, 0.5)
+        _, h_gws, _ = gws_sur(q, chiA, chiB, f_low=0.0, f_ref=omega_ref / np.pi, times=times,
+                              units="dimensionless", inclination=np.pi / 3, phi_ref=0.2)
+        hp, hc = model(jnp.array(times), jnp.asarray(params), inclination=np.pi / 3,
+                       phi_ref=0.2, t_ref=jnp.float64(info["t_ref"]), anchor_frame_at_tref=True)
+        h_nn = np.asarray(hp, np.float64) - 1j * np.asarray(hc, np.float64)
         inner = np.vdot(h_gws, h_nn)
+        norm = np.sqrt(np.vdot(h_nn, h_nn).real * np.vdot(h_gws, h_gws).real)
         dphi = float(np.angle(inner))
-        norm_nn = float(np.vdot(h_nn, h_nn).real)
-        norm_gws = float(np.vdot(h_gws, h_gws).real)
-        match = float(np.abs(inner) / np.sqrt(norm_nn * norm_gws))
-        mismatch = 1.0 - match
-
-        print(
-            f"\n  q={q}: |Δφ|={abs(dphi):.4f} rad, "
-            f"match={match:.6f}, mismatch={mismatch:.3e}"
-        )
-
-        # Pre-fix the offset was ~0.6 rad.  Target: small enough that the
-        # mode-dependent shift is resolved.  The residual is dominated by
-        # the NN training error δφ(q,χ) (~0.001-0.01 rad).  Leave some
-        # headroom to cover the small JAX-vs-gws omega(t) mismatch.
-        assert abs(dphi) < 0.05, (
-            f"|Δφ|={abs(dphi):.3f} rad too large — fix may not be working"
-        )
-        assert mismatch < 0.01
+        mismatch_fixed = 1.0 - float(inner.real / norm)
+        print(f"\n  q={q}: |dphi|={abs(dphi):.2e} rad, fixed-phase mismatch={mismatch_fixed:.2e}")
+        assert abs(dphi) < 1e-2
+        assert mismatch_fixed < 1e-3

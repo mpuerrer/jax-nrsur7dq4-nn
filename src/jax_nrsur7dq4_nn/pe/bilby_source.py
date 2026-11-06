@@ -543,7 +543,8 @@ def _condition_td_to_fd_numpy(
     Parameters
     ----------
     t_raw : ndarray
-        Sample times [s] of the input TD. Must be peak-aligned to ``t = 0``.
+        Sample times [s] of the input TD, with ``t = 0`` at NRSur7dq4's peak
+        (the peak of the total amplitude summed over modes).
     hp_raw, hc_raw : ndarray
         Plus/cross polarisations [strain] sampled at ``t_raw``.
     frequency_array : ndarray
@@ -583,13 +584,6 @@ def _condition_td_to_fd_numpy(
     return dict(plus=h_plus, cross=h_cross)
 
 
-def _peak_align(t: np.ndarray, hp: np.ndarray, hc: np.ndarray) -> np.ndarray:
-    """Return a copy of ``t`` shifted so that the |h|² peak sits at t = 0."""
-    env = hp * hp + hc * hc
-    ip = int(np.argmax(env))
-    return t - t[ip]
-
-
 def lal_nrsur7dq4_td_frequency_domain(
     frequency_array,
     mass_1,
@@ -609,7 +603,8 @@ def lal_nrsur7dq4_td_frequency_domain(
 
     Drop-in alternative to :func:`nrsur7dq4_nn_frequency_domain` that calls
     ``lalsimulation.SimInspiralChooseTDWaveform`` with the ``NRSur7dq4``
-    approximant, peak-aligns the TD output, and feeds it through the same
+    approximant, keeps LAL's time axis (t = 0 at NRSur7dq4's peak, the NN
+    adapter's convention), and feeds it through the same
     Tukey-window + FFT + epoch-correction conditioning used by the NN adapter
     (:func:`_condition_td_to_fd_numpy`).
 
@@ -710,8 +705,13 @@ def lal_nrsur7dq4_td_frequency_domain(
     epoch = hp_ts.epoch.gpsSeconds + hp_ts.epoch.gpsNanoSeconds * 1e-9
     t_raw = epoch + np.arange(len(hp_raw)) * dt
 
-    # ── 3. Peak-align so |h|^2 peak sits at t = 0 ────────────────────────
-    t_aligned = _peak_align(t_raw, hp_raw, hc_raw)
+    # ── 3. Time axis: LAL's epoch already puts NRSur7dq4's t = 0 (peak of the
+    #    total amplitude summed over modes) at t = 0, the same convention as
+    #    gwsurrogate and the NN adapter (agreement ~1e-11 in mismatch). Do NOT
+    #    re-align on the peak of |h+|^2 + |hx|^2 seen by this observer: for
+    #    inclined, precessing systems that peak is shifted by ~1 M, a
+    #    parameter-dependent time offset worth tens of nats at SNR 25.
+    t_aligned = t_raw
 
     # ── 4. Tukey + FFT + epoch correction (identical to NN adapter) ──────
     return _condition_td_to_fd_numpy(
