@@ -309,3 +309,25 @@ class TestLalTdSource:
             a, b = lal_fd[pol][band], gws_fd[pol][band]
             mm = 1 - np.vdot(a, b).real / np.sqrt(np.vdot(a, a).real * np.vdot(b, b).real)
             assert mm < 1e-6, (pol, mm)
+
+
+# ── (8) generate_waveform starts at NRSur7dq4's t_low ─────────────────────
+
+class TestGenerateWaveformStart:
+    @pytest.mark.parametrize("case", list(PRECESSING))
+    def test_f_low_start_matches_gwsurrogate(self, model, dyn_sur, case):
+        from jax_nrsur7dq4_nn.model import generate_waveform
+        from jax_nrsur7dq4_nn.pe.spin_remap_gwsur import find_input_spins_gwsur
+
+        q, A, B = PRECESSING[case]
+        M = 71.0
+        Msec = M * MTSUN_SI
+        f_low, f_ref = 20.0, 25.0
+        params, info = find_input_spins_gwsur(dyn_sur, q, A, B, f_ref, M)
+        t_s, hp, hc = generate_waveform(model, jnp.asarray(params), M, 400.0, f_low=f_low,
+                                        t_ref=info["t_ref"], anchor_frame_at_tref=True)
+        t_low = dyn_sur._get_t_from_omega(np.pi * f_low * Msec, q, A, B, 0.0, None)
+        # network spin error at t_ref, amplified by the rule's sensitivity, limits this;
+        # the network's own omega crossing was off by up to ~280 M for these systems
+        assert abs(t_s[0] / Msec - t_low) < 2.0
+        assert np.all(np.isfinite(np.asarray(hp)))

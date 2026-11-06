@@ -86,7 +86,7 @@ times_s, hp, hc = generate_waveform(
     M_total_Msun = 60.0,       # total mass [solar masses]
     dist_mpc     = 400.0,      # luminosity distance [Mpc]
     delta_t_s    = 1.0 / 4096, # sample spacing [seconds]
-    f_low        = 20.0,       # start frequency [Hz]; None = full waveform
+    f_low        = 20.0,       # start frequency [Hz], NRSur7dq4's t_low rule; None = full waveform
     inclination  = 0.0,
     phi_ref      = 0.0,
 )
