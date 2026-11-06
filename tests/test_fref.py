@@ -3,7 +3,9 @@ Tests for reference-frequency / reference-time spin solver.
 
 Covers:
   - get_dynamics() output shapes and sanity
-  - Round-trip consistency: extract spins at t_ref/f_ref, solve back, recover params
+  - Round-trip consistency: extract spins at t_ref/f_ref, solve back, recover params.
+    Spins at the reference are LAL-frame (co-orbital) components, the
+    convention of gwsurrogate's f_ref interface.
   - Waveform consistency: waveforms from original and recovered params must match
   - Hz convenience wrapper
   - Error handling for out-of-range inputs
@@ -18,11 +20,17 @@ from jax_nrsur7dq4_nn.fref import (
     find_input_spins_at_fref,
     find_input_spins_at_fref_Hz,
     find_input_spins_at_tref,
+    _coorb_spins_at_time,
     _omega_to_tref,
-    _omega_to_tref_linear,
-    _spins_at_time,
     MTSUN_SI,
 )
+from jax_nrsur7dq4_nn.nrsur_tref import tref_nrsur
+
+
+def _lal_spins(model, dyn, t_ref):
+    """LAL-frame (co-orbital) spins at t_ref from network dynamics."""
+    chi6 = _coorb_spins_at_time(model, dyn, jnp.asarray(t_ref, dtype=jnp.float64))
+    return chi6[:3].astype(jnp.float32), chi6[3:].astype(jnp.float32)
 
 
 # ── Test parameters ──────────────────────────────────────────────────────
@@ -117,9 +125,7 @@ class TestFindInputSpinsAtTref:
 
         # Pick a reference time in the inspiral
         t_ref = float(dyn["t_native"][100])
-        chiA_ref, chiB_ref = _spins_at_time(
-            dyn["t_native"], dyn["chiA"], dyn["chiB"], jnp.float64(t_ref),
-        )
+        chiA_ref, chiB_ref = _lal_spins(model, dyn, jnp.float64(t_ref))
 
         params_recovered, info = find_input_spins_at_tref(
             model, Q_PREC, chiA_ref, chiB_ref, t_ref, verbose=False,
@@ -135,9 +141,7 @@ class TestFindInputSpinsAtTref:
         """Aligned-spin case: spins barely evolve, should converge fast."""
         dyn = model.get_dynamics(PARAMS_ALIGNED)
         t_ref = float(dyn["t_native"][80])
-        chiA_ref, chiB_ref = _spins_at_time(
-            dyn["t_native"], dyn["chiA"], dyn["chiB"], jnp.float64(t_ref),
-        )
+        chiA_ref, chiB_ref = _lal_spins(model, dyn, jnp.float64(t_ref))
 
         params_recovered, info = find_input_spins_at_tref(
             model, Q_ALIGNED, chiA_ref, chiB_ref, t_ref, verbose=False,
@@ -154,9 +158,7 @@ class TestFindInputSpinsAtTref:
         """Precessing case should converge within a reasonable number of iterations."""
         dyn = model.get_dynamics(PARAMS_PREC)
         t_ref = float(dyn["t_native"][120])
-        chiA_ref, chiB_ref = _spins_at_time(
-            dyn["t_native"], dyn["chiA"], dyn["chiB"], jnp.float64(t_ref),
-        )
+        chiA_ref, chiB_ref = _lal_spins(model, dyn, jnp.float64(t_ref))
 
         _, info = find_input_spins_at_tref(
             model, Q_PREC, chiA_ref, chiB_ref, t_ref, verbose=False,
@@ -180,9 +182,7 @@ class TestFindInputSpinsAtFref:
 
         # Get the spins at that frequency
         t_ref = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
-        chiA_ref, chiB_ref = _spins_at_time(
-            dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref,
-        )
+        chiA_ref, chiB_ref = _lal_spins(model, dyn, t_ref)
 
         params_recovered, info = find_input_spins_at_fref(
             model, Q_PREC, chiA_ref, chiB_ref, float(f_ref), verbose=False,
@@ -202,9 +202,7 @@ class TestFindInputSpinsAtFref:
         f_ref = omega_ref / jnp.pi
 
         t_ref = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
-        chiA_ref, chiB_ref = _spins_at_time(
-            dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref,
-        )
+        chiA_ref, chiB_ref = _lal_spins(model, dyn, t_ref)
 
         params_recovered, info = find_input_spins_at_fref(
             model, Q_PREC, chiA_ref, chiB_ref, float(f_ref),
@@ -223,37 +221,34 @@ class TestFindInputSpinsAtFref:
 
         assert rel_err < 1e-6, f"Relative waveform error = {rel_err:.2e}"
 
-    def test_reference_strategy_uses_target_spin_tref(self, model):
-        """Default f_ref behavior should freeze t_ref from the reference spins.
-
-        This matches gwsurrogate/LAL's convention: the supplied spins live at
-        the reference epoch, and that same state determines the omega-to-time
-        lookup before solving for the NN's t[0] spin inputs.
-        """
+    def test_reference_strategy_uses_nrsur_rule(self, model):
+        """The default strategy takes t_ref from NRSur7dq4's own rule,
+        evaluated with the requested spins at the reference, exactly as
+        gwsurrogate and LAL do (not from the network's omega crossing)."""
         dyn = model.get_dynamics(PARAMS_PREC)
         omega_ref = float(dyn["omega"][100])
         f_ref = omega_ref / jnp.pi
-
-        t_ref = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
-        chiA_ref, chiB_ref = _spins_at_time(
-            dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref,
-        )
-
-        params_target = jnp.concatenate([
-            jnp.atleast_1d(jnp.float32(Q_PREC)), chiA_ref, chiB_ref,
-        ])
-        dyn_target = model.get_dynamics(params_target)
-        t_ref_expected = _omega_to_tref_linear(
-            dyn_target["t_native"], dyn_target["omega"], float(omega_ref),
-        )
+        t_cross = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
+        chiA_ref, chiB_ref = _lal_spins(model, dyn, t_cross)
 
         _, info = find_input_spins_at_fref(
             model, Q_PREC, chiA_ref, chiB_ref, float(f_ref),
         )
-
+        t_expected = float(tref_nrsur(Q_PREC, np.asarray(chiA_ref, float),
+                                      np.asarray(chiB_ref, float), omega_ref))
         assert info["t_ref_strategy"] == "reference"
-        assert info["t_ref_interpolation"] == "linear"
-        assert abs(info["t_ref"] - t_ref_expected) < 1e-10
+        assert info["t_ref_interpolation"] == "nrsur7dq4_rule"
+        assert abs(info["t_ref"] - t_expected) < 1e-10
+
+    def test_reference_rule_matches_gwsurrogate(self, model, gws_sur):
+        dyn_sur = gws_sur._sur_dimless.dynamics_sur
+        chiA = np.array([0.4, 0.1, 0.3])
+        chiB = np.array([0.0, -0.1, 0.2])
+        omega_ref = 0.03
+        _, info = find_input_spins_at_fref(model, Q_PREC, chiA, chiB, omega_ref / np.pi)
+        t_gws = dyn_sur._get_t_from_omega(omega_ref, Q_PREC, chiA.astype(np.float32).astype(float),
+                                          chiB.astype(np.float32).astype(float), 0.0, None)
+        assert abs(info["t_ref"] - t_gws) < 1e-8
 
 
 # ── Hz wrapper test ──────────────────────────────────────────────────────
@@ -266,9 +261,7 @@ class TestFindInputSpinsAtFrefHz:
         f_ref_geom = omega_ref / jnp.pi
 
         t_ref = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref)
-        chiA_ref, chiB_ref = _spins_at_time(
-            dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref,
-        )
+        chiA_ref, chiB_ref = _lal_spins(model, dyn, t_ref)
 
         # Convert f_ref_geom to Hz for a given total mass
         M_total = 60.0  # solar masses
@@ -288,6 +281,21 @@ class TestFindInputSpinsAtFrefHz:
         )
         assert "f_ref_Hz" in info_Hz
         assert "M_total_Msun" in info_Hz
+
+
+class TestPhysicalModel:
+    def test_readme_fref_example(self, h5_path):
+        """The README example: physical-units model, Hz solver, anchored call."""
+        from jax_nrsur7dq4_nn import NRSur7dq4NNModel
+
+        model = NRSur7dq4NNModel(h5path=h5_path, M_total_Msun=60.0, dist_mpc=400.0)
+        params, info = find_input_spins_at_fref_Hz(
+            model, q=2.0, chiA_at_ref=[0.4, 0.1, 0.3], chiB_at_ref=[0.0, 0.0, 0.2],
+            f_ref_Hz=20.0, M_total_Msun=60.0,
+        )
+        assert info["converged"]
+        hp, hc = model(params, t_ref=info["t_ref"], anchor_frame_at_tref=True)
+        assert np.all(np.isfinite(np.asarray(hp))) and np.all(np.isfinite(np.asarray(hc)))
 
 
 # ── Error handling tests ─────────────────────────────────────────────────
