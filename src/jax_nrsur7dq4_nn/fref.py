@@ -13,6 +13,18 @@ find_input_spins_at_fref_Hz
     Convenience wrapper with f_ref in Hz and total mass in solar masses.
 find_input_spins_at_tref
     Spins specified at a time in units of M.
+tref_from_t0_dynamics
+    NRSur7dq4 reference time for a system given by its t[0] spins.
+
+Conventions
+-----------
+Spins "at the reference" are in the LAL source frame at that epoch: ``z`` along
+the orbital angular momentum and ``x`` along the separation vector, i.e. the
+co-orbital components. The network's spin pieces predict co-precessing
+components; their co-orbital components are ``rotate_spin(chi_copr, orbphase)``
+at the same time. The reference time for a reference frequency follows
+NRSur7dq4's own rule (:mod:`jax_nrsur7dq4_nn.nrsur_tref`), not the crossing of
+the network's predicted ``omega(t)``.
 """
 
 from __future__ import annotations
@@ -26,6 +38,7 @@ import numpy as np
 from jaxtyping import Array
 
 from jax_nrsur7dq4_nn.spline import _build_spline_coeffs, _eval_spline
+from jax_nrsur7dq4_nn.nrsur_tref import check_omega_ref, rotate_spin, tref_nrsur
 
 if TYPE_CHECKING:
     from jax_nrsur7dq4_nn.model import NRSur7dq4NNModelGeometric
@@ -225,18 +238,19 @@ def _validate_inputs(q: float, chiA: Array, chiB: Array) -> None:
             )
 
 
-def _validate_omega_ref(omega_ref: float, omega: Array) -> None:
-    """Check that omega_ref is within the safe inspiral range."""
+def _validate_omega_ref(
+    omega_ref: float, omega: Array, q: float, chiA: Array, chiB: Array,
+) -> None:
+    """Check omega_ref against NRSur7dq4's limits and the inspiral cutoff.
+
+    The lower bound is NRSur7dq4's own (frozen-spin frequency at the first
+    node for the spins at the reference), so a point is rejected exactly when
+    gwsurrogate would reject it. The upper bound keeps the reference in the
+    inspiral, below ``_OMEGA_SAFETY_FRACTION`` of the network's peak frequency.
+    """
     _, omega_max_safe = _safe_inspiral_range(omega)
-    omega_min = float(omega[0])
     omega_peak = float(np.asarray(omega).max())
     f_gw_max = omega_max_safe / np.pi
-    if omega_ref < omega_min:
-        raise WaveformDomainError(
-            f"omega_ref={omega_ref:.6f} is below the model's minimum "
-            f"orbital frequency {omega_min:.6f} (1/M). "
-            f"Try a higher reference frequency."
-        )
     if omega_ref > omega_max_safe:
         raise WaveformDomainError(
             f"omega_ref={omega_ref:.6f} exceeds the safe inspiral cutoff "
@@ -246,6 +260,7 @@ def _validate_omega_ref(omega_ref: float, omega: Array) -> None:
             f"Maximum safe GW frequency: f_GW = {f_gw_max:.6f} (1/M). "
             f"Try a lower reference frequency."
         )
+    check_omega_ref(q, chiA, chiB, omega_ref)
 
 
 def _validate_tref(t_ref: float, t_native: Array) -> None:
@@ -274,8 +289,8 @@ def _solve_newton(
     """Run damped Newton's method on a 6-d residual function.
 
     Uses a simple backtracking line search: if a full Newton step increases
-    ``||residual||`` or pushes any spin component outside ``[-spin_bound,
-    spin_bound]``, the step length is halved (up to ``max_backtrack`` times)
+    ``||residual||`` or pushes either spin magnitude above ``spin_bound``,
+    the step length is halved (up to ``max_backtrack`` times)
     until progress is made.  This keeps the solver stable for strongly
     precessing configurations where the naive Newton step overshoots the
     valid spin region and the NN then produces garbage.
@@ -288,7 +303,7 @@ def _solve_newton(
     tol            : convergence tolerance on ||residual||.
     verbose        : print iteration info.
     max_backtrack  : halving steps per iteration before giving up.
-    spin_bound     : reject steps that push |chi_i| above this value.
+    spin_bound     : reject steps that push a spin magnitude above this value.
 
     Returns
     -------
@@ -328,7 +343,9 @@ def _solve_newton(
         accepted = False
         for _k in range(max_backtrack + 1):
             chi_trial = chi - step * delta
-            if float(jnp.max(jnp.abs(chi_trial))) > spin_bound:
+            mags = (float(jnp.linalg.norm(chi_trial[:3])),
+                    float(jnp.linalg.norm(chi_trial[3:])))
+            if max(mags) > spin_bound:
                 step *= 0.5
                 continue
             r_trial = residual_fn(chi_trial).astype(jnp.float64)
@@ -366,6 +383,217 @@ def _solve_newton(
 
 # ── Public API ───────────────────────────────────────────────────────────
 
+def _solve_fixed_magnitudes(
+    residual_fn,
+    chi_init: Array,
+    mags: tuple[float, float],
+    max_iter: int,
+    tol: float,
+    verbose: bool,
+    *,
+    xtol: float = 1e-10,
+    gtol: float = 1e-3,
+) -> tuple[Array, dict]:
+    """Levenberg-Marquardt solve over spin directions with fixed magnitudes.
+
+    NRSur7dq4's spin evolution conserves each spin magnitude, so the t[0]
+    spins have the magnitudes of the spins at the reference. Parametrising each
+    spin by two angles keeps the solution on those spheres. This removes the
+    spurious roots outside the training domain that an unconstrained Newton
+    solve can reach (the network does not conserve magnitudes exactly away
+    from its domain). The residual can then not vanish exactly; convergence
+    is declared when the step in the angles stalls or the point is stationary
+    (relative gradient below ``gtol``).
+    """
+    mags = (float(mags[0]), float(mags[1]))
+    active = [k for k in range(2) if mags[k] > 1e-10]
+
+    def to_chi(u):
+        parts, idx = [], 0
+        for k in range(2):
+            if mags[k] > 1e-10:
+                th, ph = u[idx], u[idx + 1]
+                idx += 2
+                parts.append(mags[k] * jnp.stack(
+                    [jnp.sin(th) * jnp.cos(ph), jnp.sin(th) * jnp.sin(ph), jnp.cos(th)]))
+            else:
+                parts.append(jnp.zeros(3, dtype=jnp.float64))
+        return jnp.concatenate(parts)
+
+    chi0 = np.asarray(chi_init, dtype=np.float64)
+    u = []
+    for k in active:
+        v = chi0[3 * k:3 * k + 3]
+        n = max(np.linalg.norm(v), 1e-300)
+        u += [np.arccos(np.clip(v[2] / n, -1.0, 1.0)), np.arctan2(v[1], v[0])]
+    u = jnp.asarray(u, dtype=jnp.float64)
+
+    def f(uu):
+        return residual_fn(to_chi(uu)).astype(jnp.float64)
+
+    jac_fn = jax.jacobian(f)
+    r = f(u)
+    cost = float(jnp.sum(r * r))
+    lam = 1e-3
+    converged = False
+    i = 0
+    for i in range(max_iter):
+        if verbose:
+            print(f"  fixed-|chi| LM iter {i}: ||residual|| = {np.sqrt(cost):.3e}")
+        if np.sqrt(cost) < tol:
+            converged = True
+            break
+        J = jac_fn(u)
+        A = J.T @ J
+        g = J.T @ r
+        accepted = False
+        for _k in range(12):
+            du = -jnp.linalg.solve(A + lam * jnp.eye(A.shape[0]), g)
+            r_trial = f(u + du)
+            cost_trial = float(jnp.sum(r_trial * r_trial))
+            if np.isfinite(cost_trial) and cost_trial <= cost:
+                u, r, cost = u + du, r_trial, cost_trial
+                lam = max(lam / 3.0, 1e-12)
+                accepted = True
+                break
+            lam *= 4.0
+        if accepted and float(jnp.max(jnp.abs(du))) < xtol:
+            converged = True
+            break
+        if not accepted:
+            # No step lowers the cost: at a least-squares minimum with a
+            # nonzero residual (the network does not conserve |chi| exactly),
+            # float32 noise blocks further progress. Accept it as converged
+            # when the gradient is small relative to ||J|| ||r||.
+            rel_grad = float(jnp.linalg.norm(g) /
+                             (jnp.linalg.norm(J) * jnp.sqrt(cost) + 1e-300))
+            converged = rel_grad < gtol
+            break
+
+    info = {
+        "converged": bool(converged),
+        "n_iter": i + 1,
+        "residual_norm": float(np.sqrt(cost)),
+    }
+    return to_chi(u).astype(jnp.float32), info
+
+
+def _solve_spins(
+    residual_fn,
+    chi_init: Array,
+    target: Array,
+    max_iter: int,
+    tol: float,
+    verbose: bool,
+    *,
+    mag_tol: float = 0.02,
+) -> tuple[Array, dict]:
+    """Newton solve with a fixed-magnitude fallback for spurious roots.
+
+    The unconstrained Newton solve inverts the network's spin map exactly
+    where that is well posed. If it fails, or lands on a root whose spin
+    magnitudes differ from the targets' by more than ``mag_tol`` (a root the
+    true, magnitude-conserving dynamics cannot have), the fixed-magnitude
+    solver is used instead. ``info["solver"]`` records which one produced the
+    result.
+    """
+    t = np.asarray(target, dtype=np.float64)
+    target_mags = (float(np.linalg.norm(t[:3])), float(np.linalg.norm(t[3:])))
+    bound = max(0.8, *target_mags) + 1e-3
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        chi, info = _solve_newton(residual_fn, chi_init, max_iter, tol, verbose,
+                                  spin_bound=bound)
+    c = np.asarray(chi, dtype=np.float64)
+    mags = (float(np.linalg.norm(c[:3])), float(np.linalg.norm(c[3:])))
+    spurious = any(abs(m - tm) > mag_tol for m, tm in zip(mags, target_mags))
+    if info["converged"] and not spurious:
+        info["solver"] = "newton"
+        return chi, info
+
+    chi2, info2 = _solve_fixed_magnitudes(
+        residual_fn, chi_init, target_mags, max(max_iter, 50), tol, verbose)
+    info2["solver"] = "fixed-magnitude"
+    info2["newton_info"] = dict(info, spin_magnitudes=mags)
+    if not info2["converged"]:
+        warnings.warn(
+            "Spin solver did not converge (Newton and fixed-magnitude fallback); "
+            f"||residual|| = {info2['residual_norm']:.3e}.",
+            stacklevel=3,
+        )
+    return chi2, info2
+
+
+def _orbphase64(model, omega: Array) -> Array:
+    """Float64 orbital phase from the network's omega (orbphase(t[0]) = 0).
+
+    Accepts the geometric model or the physical-units wrapper.
+    """
+    geo = getattr(model, "_inner", model)
+    return omega.astype(jnp.float64) @ geo.phase_matrix.T
+
+
+def _coorb_spins_at_time(model, dyn: dict, t_ref: Array) -> Array:
+    """(6,) co-orbital (LAL-frame) spins at ``t_ref`` from network dynamics."""
+    chiA_ref, chiB_ref = _spins_at_time(dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref)
+    phase64 = _orbphase64(model, dyn["omega"])
+    c = _build_spline_coeffs(dyn["t_native"].astype(jnp.float64), phase64)
+    phi = _eval_spline(jnp.atleast_1d(jnp.asarray(t_ref, dtype=jnp.float64)),
+                       dyn["t_native"].astype(jnp.float64), phase64, c)[0]
+    return jnp.concatenate([rotate_spin(chiA_ref.astype(jnp.float64), phi),
+                            rotate_spin(chiB_ref.astype(jnp.float64), phi)])
+
+
+def _initial_guess(model, q_arr: Array, chi_target: Array, t_ref: Array) -> Array:
+    """t[0] spins whose co-orbital spins at t_ref are close to the target.
+
+    Co-precessing spins change little between t[0] and t_ref while the
+    co-orbital ones rotate with the orbit, so the target rotated back by the
+    accumulated phase is a good start: ``rotate_spin(target, -delta)``.
+    """
+    dyn0 = model.get_dynamics(jnp.concatenate([jnp.atleast_1d(q_arr),
+                                               chi_target.astype(jnp.float32)]))
+    phase64 = _orbphase64(model, dyn0["omega"])
+    t_nat = dyn0["t_native"].astype(jnp.float64)
+    c = _build_spline_coeffs(t_nat, phase64)
+    delta = _eval_spline(jnp.atleast_1d(jnp.asarray(t_ref, dtype=jnp.float64)),
+                         t_nat, phase64, c)[0]
+    t64 = chi_target.astype(jnp.float64)
+    return jnp.concatenate([rotate_spin(t64[:3], -delta), rotate_spin(t64[3:], -delta)])
+
+
+def tref_from_t0_dynamics(
+    model,
+    dyn: dict,
+    q,
+    omega_ref,
+    *,
+    n_iter: int = 6,
+    n_safe: int | None = None,
+) -> Array:
+    """NRSur7dq4 reference time for a system specified by its t[0] spins.
+
+    NRSur7dq4's rule takes the spins *at* the reference, which for a t[0]
+    specification are only known once ``t_ref`` is: ``t_ref`` solves
+    ``g(t) = rule(chi_coorb(t)) - t = 0``. The co-orbital spins rotate with the
+    orbit, so a plain fixed-point iteration contracts only by ~0.5 per step;
+    instead, start from the crossing of the network's ``omega(t)`` (typically
+    within ~10 M) and take Newton steps with the derivative from ``jax.jvp``.
+    Traceable under ``jit``/``vmap`` when ``n_safe`` is given.
+    """
+    t_ref = _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref, n_safe=n_safe)
+
+    def g(t):
+        chi6 = _coorb_spins_at_time(model, dyn, t)
+        return tref_nrsur(q, chi6[:3], chi6[3:], omega_ref) - t
+
+    for _ in range(n_iter):
+        val, dval = jax.jvp(g, (t_ref,), (jnp.ones_like(t_ref),))
+        dval = jnp.where(jnp.abs(dval) < 1e-3, -1.0, dval)
+        t_ref = t_ref - val / dval
+    return t_ref
+
+
 def find_input_spins_at_tref(
     model: "NRSur7dq4NNModelGeometric",
     q: float,
@@ -383,20 +611,20 @@ def find_input_spins_at_tref(
     ----------
     model       : loaded NRSur7dq4NNModel (geometric or physical).
     q           : mass ratio m1/m2, in [1, 4].
-    chiA_at_ref : (3,) spin components of body A at t_ref.
-    chiB_at_ref : (3,) spin components of body B at t_ref.
+    chiA_at_ref : (3,) spin of body A at t_ref, LAL source frame (co-orbital).
+    chiB_at_ref : (3,) spin of body B at t_ref, LAL source frame (co-orbital).
     t_ref       : reference time in units of M (must be within model range).
     max_iter    : maximum Newton iterations (default 20).
-    tol         : convergence tolerance on ||residual|| (default 1e-8).
+    tol         : convergence tolerance on ||residual|| (default 1e-6).
     verbose     : print iteration diagnostics.
 
     Returns
     -------
     params : (7,) array [q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz]
-        Model input parameters.  Pass directly to ``model(t_out, params)``.
+        Model input parameters (co-orbital spins at t[0]).
     info : dict
         ``converged`` (bool), ``n_iter`` (int), ``residual_norm`` (float),
-        ``t_ref`` (float).
+        ``t_ref`` (float), ``solver`` ("newton" or "fixed-magnitude").
     """
     chiA_at_ref = jnp.asarray(chiA_at_ref, dtype=jnp.float32)
     chiB_at_ref = jnp.asarray(chiB_at_ref, dtype=jnp.float32)
@@ -404,24 +632,18 @@ def find_input_spins_at_tref(
 
     _validate_inputs(q, chiA_at_ref, chiB_at_ref)
 
-    # Quick check: get dynamics with the initial guess to validate t_ref
     q_arr = jnp.float32(q)
-    init_params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_target])
-    dyn0 = model.get_dynamics(init_params)
-    _validate_tref(t_ref, dyn0["t_native"])
-
+    _validate_tref(t_ref, model.t_native)
     t_ref_arr = jnp.float64(t_ref)
+    target64 = chi_target.astype(jnp.float64)
 
     def residual_fn(chi_6):
         params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_6.astype(jnp.float32)])
         dyn = model.get_dynamics(params)
-        chiA_ref, chiB_ref = _spins_at_time(
-            dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref_arr,
-        )
-        return jnp.concatenate([chiA_ref, chiB_ref]) - chi_target
+        return _coorb_spins_at_time(model, dyn, t_ref_arr) - target64
 
-    chi_init = chi_target.astype(jnp.float64)
-    chi_sol, info = _solve_newton(residual_fn, chi_init, max_iter, tol, verbose)
+    chi_init = _initial_guess(model, q_arr, chi_target, t_ref_arr)
+    chi_sol, info = _solve_spins(residual_fn, chi_init, target64, max_iter, tol, verbose)
 
     info["t_ref"] = t_ref
     params_out = jnp.concatenate([jnp.atleast_1d(q_arr), chi_sol])
@@ -439,7 +661,7 @@ def find_input_spins_at_fref(
     tol: float = 1e-6,
     verbose: bool = False,
     t_ref_strategy: str = "reference",
-    t_ref_interpolation: str = "linear",
+    t_ref_interpolation: str = "spline",
 ) -> tuple[Array, dict]:
     """Find model input parameters for spins specified at a GW reference frequency.
 
@@ -447,47 +669,39 @@ def find_input_spins_at_fref(
     ----------
     model       : loaded NRSur7dq4NNModel (geometric or physical).
     q           : mass ratio m1/m2, in [1, 4].
-    chiA_at_ref : (3,) spin components of body A at f_ref.
-    chiB_at_ref : (3,) spin components of body B at f_ref.
+    chiA_at_ref : (3,) spin of body A at f_ref, LAL source frame (co-orbital).
+    chiB_at_ref : (3,) spin of body B at f_ref, LAL source frame (co-orbital).
     f_ref       : reference GW frequency in geometric units (1/M).
         Related to the orbital angular frequency by ``omega_ref = pi * f_ref``.
         To convert from Hz, use :func:`find_input_spins_at_fref_Hz`.
     max_iter    : maximum Newton iterations (default 20).
-    tol         : convergence tolerance on ||residual|| (default 1e-8).
+    tol         : convergence tolerance on ||residual|| (default 1e-6).
     verbose     : print iteration diagnostics.
     t_ref_strategy : {"reference", "candidate"}
-        How to determine the reference time used by the spin remap.
-        ``"reference"`` (default) matches gwsurrogate/LAL NRSur7dq4:
-        compute ``t_ref`` once from the requested spins-at-``f_ref`` state,
-        then solve for NN input spins at that fixed time. ``"candidate"``
-        preserves the older internal round-trip behavior where ``t_ref`` is
-        recomputed from each candidate NN input spin vector during Newton.
+        ``"reference"`` (default) uses NRSur7dq4's own reference-time rule
+        (:func:`jax_nrsur7dq4_nn.nrsur_tref.tref_nrsur`), evaluated with the
+        requested spins at the reference, exactly as gwsurrogate and LAL do.
+        ``"candidate"`` recomputes ``t_ref`` from the crossing of each
+        candidate's predicted ``omega(t)``; it is kept for diagnostics and does
+        not reproduce NRSur7dq4's reference epoch.
     t_ref_interpolation : {"linear", "spline"}
-        Interpolation used for the fixed ``"reference"`` strategy.
-        ``"linear"`` matches gwsurrogate's omega-to-time lookup.
+        Inversion of the predicted ``omega(t)`` for the ``"candidate"``
+        strategy only.
 
     Returns
     -------
     params : (7,) array [q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz]
-        Model input parameters.  Pass directly to ``model(t_out, params)``.
+        Model input parameters (co-orbital spins at t[0]).
     info : dict
         ``converged`` (bool), ``n_iter`` (int), ``residual_norm`` (float),
-        ``t_ref`` (float), ``omega_ref`` (float).
+        ``t_ref`` (float), ``omega_ref`` (float), ``solver``.
     """
     chiA_at_ref = jnp.asarray(chiA_at_ref, dtype=jnp.float32)
     chiB_at_ref = jnp.asarray(chiB_at_ref, dtype=jnp.float32)
     chi_target = jnp.concatenate([chiA_at_ref, chiB_at_ref])  # (6,)
+    target64 = chi_target.astype(jnp.float64)
 
     _validate_inputs(q, chiA_at_ref, chiB_at_ref)
-
-    omega_ref = jnp.pi * f_ref
-
-    # Validate omega_ref against initial-guess dynamics
-    q_arr = jnp.float32(q)
-    init_params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_target])
-    dyn0 = model.get_dynamics(init_params)
-    _validate_omega_ref(float(omega_ref), dyn0["omega"])
-
     if t_ref_strategy not in {"reference", "candidate"}:
         raise ValueError(
             "t_ref_strategy must be either 'reference' or 'candidate', "
@@ -499,75 +713,58 @@ def find_input_spins_at_fref(
             f"got {t_ref_interpolation!r}."
         )
 
-    # Precompute inspiral cutoff index from concrete omega values. For the
-    # candidate strategy this is a structural constant — it must not be
-    # recomputed inside the traced residual function (JAX tracers are not
-    # convertible to NumPy arrays).
-    n_safe, _ = _safe_inspiral_range(dyn0["omega"])
+    omega_ref = float(jnp.pi * f_ref)
+    q_arr = jnp.float32(q)
+    dyn0 = model.get_dynamics(jnp.concatenate([jnp.atleast_1d(q_arr), chi_target]))
+    _validate_omega_ref(omega_ref, dyn0["omega"], q, np.asarray(chiA_at_ref, float),
+                        np.asarray(chiB_at_ref, float))
 
-    if t_ref_interpolation == "linear":
-        t_ref_init = jnp.float64(
-            _omega_to_tref_linear(
-                dyn0["t_native"], dyn0["omega"], float(omega_ref), n_safe=n_safe,
-            )
-        )
-    else:
-        t_ref_init = _omega_to_tref(
-            dyn0["t_native"], dyn0["omega"], omega_ref, n_safe=n_safe,
-        )
-
-    if float(t_ref_init) > -50.0:
+    # NRSur7dq4's reference time for the requested state (exact gwsurrogate/LAL rule).
+    t_ref_rule = tref_nrsur(q, target64[:3], target64[3:], omega_ref)
+    if float(t_ref_rule) > -50.0:
         warnings.warn(
-            f"Reference frequency corresponds to t_ref/M = {float(t_ref_init):.1f}, "
+            f"Reference frequency corresponds to t_ref/M = {float(t_ref_rule):.1f}, "
             "which is close to merger. Results may be less accurate.",
             stacklevel=2,
         )
 
     if t_ref_strategy == "reference":
-        t_ref_fixed = t_ref_init
+        t_ref_fixed = jnp.float64(t_ref_rule)
 
         def residual_fn(chi_6):
-            params = jnp.concatenate(
-                [jnp.atleast_1d(q_arr), chi_6.astype(jnp.float32)]
-            )
+            params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_6.astype(jnp.float32)])
             dyn = model.get_dynamics(params)
-            chiA_ref, chiB_ref = _spins_at_time(
-                dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref_fixed,
-            )
-            return jnp.concatenate([chiA_ref, chiB_ref]) - chi_target
+            return _coorb_spins_at_time(model, dyn, t_ref_fixed) - target64
 
     else:
+        n_safe, _ = _safe_inspiral_range(dyn0["omega"])
+
+        def _crossing(dyn):
+            if t_ref_interpolation == "linear":
+                from jax_nrsur7dq4_nn.forward_remap import _omega_to_tref_linear_jax
+                return _omega_to_tref_linear_jax(dyn["t_native"][:n_safe],
+                                                 dyn["omega"][:n_safe], omega_ref)
+            return _omega_to_tref(dyn["t_native"], dyn["omega"], omega_ref, n_safe=n_safe)
 
         def residual_fn(chi_6):
-            params = jnp.concatenate(
-                [jnp.atleast_1d(q_arr), chi_6.astype(jnp.float32)]
-            )
+            params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_6.astype(jnp.float32)])
             dyn = model.get_dynamics(params)
-            t_ref = _omega_to_tref(
-                dyn["t_native"], dyn["omega"], omega_ref, n_safe=n_safe,
-            )
-            chiA_ref, chiB_ref = _spins_at_time(
-                dyn["t_native"], dyn["chiA"], dyn["chiB"], t_ref,
-            )
-            return jnp.concatenate([chiA_ref, chiB_ref]) - chi_target
+            return _coorb_spins_at_time(model, dyn, _crossing(dyn)) - target64
 
-    chi_init = chi_target.astype(jnp.float64)
-    chi_sol, info = _solve_newton(residual_fn, chi_init, max_iter, tol, verbose)
+    chi_init = _initial_guess(model, q_arr, chi_target, t_ref_rule)
+    chi_sol, info = _solve_spins(residual_fn, chi_init, target64, max_iter, tol, verbose)
 
     if t_ref_strategy == "reference":
-        t_ref_final = t_ref_init
+        t_ref_final = float(t_ref_rule)
     else:
-        # Compute final t_ref for the solution.
-        final_params = jnp.concatenate([jnp.atleast_1d(q_arr), chi_sol])
-        dyn_final = model.get_dynamics(final_params)
-        t_ref_final = _omega_to_tref(
-            dyn_final["t_native"], dyn_final["omega"], omega_ref, n_safe=n_safe,
-        )
+        dyn_final = model.get_dynamics(jnp.concatenate([jnp.atleast_1d(q_arr), chi_sol]))
+        t_ref_final = float(_crossing(dyn_final))
 
-    info["t_ref"] = float(t_ref_final)
-    info["omega_ref"] = float(omega_ref)
+    info["t_ref"] = t_ref_final
+    info["omega_ref"] = omega_ref
     info["t_ref_strategy"] = t_ref_strategy
-    info["t_ref_interpolation"] = t_ref_interpolation
+    info["t_ref_interpolation"] = ("nrsur7dq4_rule" if t_ref_strategy == "reference"
+                                   else t_ref_interpolation)
     params_out = jnp.concatenate([jnp.atleast_1d(q_arr), chi_sol])
     return params_out, info
 

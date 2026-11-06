@@ -20,7 +20,20 @@ import numpy as np
 
 from jax_nrsur7dq4_nn.fref import WaveformDomainError
 
+from scipy.interpolate import CubicSpline
+
 from jax_nrsur7dq4_nn.constants import MTSUN_SI as _MTSUN_SI
+from jax_nrsur7dq4_nn.nrsur_tref import tref_nrsur
+
+
+def _rotate_spin(chi, phase: float) -> np.ndarray:
+    """gwsurrogate's ``rotate_spin``: components in a frame rotated by ``+phase``.
+
+    Co-orbital components from co-precessing ones: ``_rotate_spin(chi_copr, orbphase)``.
+    """
+    chi = np.asarray(chi, dtype=np.float64)
+    c, s = np.cos(phase), np.sin(phase)
+    return np.array([chi[0] * c + chi[1] * s, -chi[0] * s + chi[1] * c, chi[2]])
 
 
 def find_input_spins_gwsur(
@@ -58,7 +71,8 @@ def find_input_spins_gwsur(
     Returns
     -------
     params : (7,) ndarray [q, chiAx, chiAy, chiAz, chiBx, chiBy, chiBz]
-        Model input parameters with spins at t[0].
+        Model input parameters: the co-orbital (LAL source frame) spins at
+        t[0], i.e. the network's input convention.
     info : dict
         ``t_ref`` (float, M), ``omega_ref`` (float, rad/M),
         ``f_ref_Hz``, ``M_total_Msun``, ``converged`` (always True),
@@ -76,7 +90,7 @@ def find_input_spins_gwsur(
     # This drops the separate _get_t_from_omega call that previously recomputed
     # t_ref via the same private routine __call__ runs internally.
     try:
-        _, _, chiA_traj, chiB_traj, t_low = dyn_sur(
+        _, orbphase_traj, chiA_traj, chiB_traj, t_low = dyn_sur(
             q, chiA.copy(), chiB.copy(),
             omega_ref=omega_ref, omega_low=omega_ref,
         )
@@ -99,7 +113,16 @@ def find_input_spins_gwsur(
         ) from exc
 
     t_ref = float(t_low)
-    params_out = np.concatenate([[float(q)], chiA_traj[0], chiB_traj[0]])
+    # dyn_sur returns co-precessing spins in the f_ref gauge, where the orbital
+    # phase at t[0] is -delta, not 0. The network's inputs are the co-orbital
+    # spins at t[0] (x along the separation vector), i.e. the co-precessing ones
+    # rotated by that phase. Returning chiA_traj[0] unrotated feeds the network a
+    # different system (in-plane spins turned by -delta relative to the orbit);
+    # at orbit-averaged order that error cancels the pre-fix frame anchoring,
+    # leaving ~1e-2 mismatch for strong precession.
+    phi0 = float(orbphase_traj[0])
+    params_out = np.concatenate([[float(q)], _rotate_spin(chiA_traj[0], phi0),
+                                 _rotate_spin(chiB_traj[0], phi0)])
     info = {
         "t_ref": t_ref,
         "f_ref_Hz": f_ref_Hz,
@@ -117,6 +140,7 @@ def forward_remap_t0_to_fref_gwsur_batch(
     M_total_Msun: np.ndarray,     # (N,)
     f_ref_Hz: float = 20.0,
     progress: bool = False,
+    n_tref_iter: int = 30,
 ) -> dict[str, np.ndarray]:
     """Forward remap from spins-at-t[0] to spins-at-f_ref via gwsurrogate ODE.
 
@@ -167,15 +191,14 @@ def forward_remap_t0_to_fref_gwsur_batch(
       ``chiA_at_fref``, ``chiB_at_fref``, ``t_ref_M``, ``omega_at_fref``,
       ``q_ref``, ``orbphase_at_tref``, ``in_range``.
 
-    Spins ``chiA_at_fref``, ``chiB_at_fref`` are in the coprecessing-at-t_ref
-    frame (L̂(t_ref) = ẑ, x̂_copr at t_ref).  Note: this is NOT yet the "L̂=ẑ,
-    n̂=x̂" frame consumed by ``SimInspiralTransformPrecessingWvf2PE`` — the two
-    differ by a rotation about ẑ of ``orbphase_at_tref`` because
-    ``init_orbphase=0`` is applied at t[0], not t_ref.  Callers that want the
-    Wvf2PE-input frame must either rotate the spins by ``Rz(orbphase_at_tref)``
-    themselves or use ``q_ref`` and ``orbphase_at_tref`` to compute a consistent
-    ``(iota_tref, phase_tref)`` for the Wvf2PE call (see the
-    ``remap_posterior_t0_to_fref`` script in this subpackage).
+    Spins ``chiA_at_fref``, ``chiB_at_fref`` are in the LAL source frame at
+    t_ref (L̂(t_ref) = ẑ, separation vector = x̂), the frame
+    ``SimInspiralTransformPrecessingWvf2PE`` and ``gwsurrogate(f_ref=...)``
+    take. ``t_ref`` follows NRSur7dq4's own rule
+    (:func:`jax_nrsur7dq4_nn.nrsur_tref.tref_nrsur`), iterated to consistency
+    with the spins at t_ref. A vector ``v`` in inertial-at-t[0] components is
+    expressed in the spin output frame as
+    ``rotate_spin(R(q_ref)^T v, orbphase_at_tref)``.
     """
     params = np.asarray(params, dtype=np.float64)
     M_total_Msun = np.asarray(M_total_Msun, dtype=np.float64)
@@ -241,21 +264,41 @@ def forward_remap_t0_to_fref_gwsur_batch(
                 print(f"    remap progress: {i + 1}/{n}", flush=True)
             continue
 
-        # Linear inversion of omega(t) at omega_ref (gwsurrogate convention).
+        # NRSur7dq4 reference time. Its rule takes the spins *at* t_ref, so
+        # t_ref solves t = rule(chi_coorb(t)); start from the crossing of the
+        # trajectory's omega.
         idx = int(np.searchsorted(omega, omega_ref, side="left"))
         idx = max(1, min(idx, len(omega) - 1))
         o0, o1 = omega[idx - 1], omega[idx]
         t0g, t1g = t_traj[idx - 1], t_traj[idx]
         frac = (omega_ref - o0) / max(o1 - o0, 1e-30)
         t_ref = float(t0g + frac * (t1g - t0g))
+        phase_spl = CubicSpline(t_traj, np.asarray(orbphase, dtype=np.float64))
+        spinA_spl = CubicSpline(t_traj, np.asarray(chiA_copr, dtype=np.float64), axis=0)
+        spinB_spl = CubicSpline(t_traj, np.asarray(chiB_copr, dtype=np.float64), axis=0)
+
+        def coorb_at(t):
+            phi = float(phase_spl(t))
+            return _rotate_spin(spinA_spl(t), phi), _rotate_spin(spinB_spl(t), phi), phi
+
+        def g(t):
+            cA, cB, _ = coorb_at(t)
+            return float(tref_nrsur(q_i, cA, cB, omega_ref)) - t
+
+        # Secant iteration on g(t) = 0 (a plain fixed-point iteration contracts
+        # only by ~0.5 per step because the co-orbital spins rotate with the orbit).
+        t_a, g_a = t_ref, g(t_ref)
+        t_b = t_a + g_a
+        for _ in range(n_tref_iter):
+            g_b = g(t_b)
+            if abs(g_b) < 1e-10 or g_b == g_a:
+                break
+            t_a, g_a, t_b = t_b, g_b, t_b - g_b * (t_b - t_a) / (g_b - g_a)
+        t_ref = t_b
         t_ref_arr[i] = t_ref
 
-        # Spins are in the coprecessing frame at t_ref (L̂(t_ref) = ẑ, x̂_copr at
-        # t_ref).  Callers that want the Wvf2PE input frame ("L̂=ẑ, n̂=x̂") need
-        # ``orbphase_at_tref`` to either rotate the spins or to recompute a
-        # consistent ``(iota_tref, phase_tref)`` pair from N̂ in this frame.
-        chiA_out[i] = [np.interp(t_ref, t_traj, chiA_copr[:, k]) for k in range(3)]
-        chiB_out[i] = [np.interp(t_ref, t_traj, chiB_copr[:, k]) for k in range(3)]
+        # LAL-frame (co-orbital) spins at t_ref: z = L(t_ref), x = separation.
+        chiA_out[i], chiB_out[i], orbphase_at_tref_out[i] = coorb_at(t_ref)
         # Quaternion is on dyn_sur.t (length L); interpolate component-wise on
         # t_traj instead.  The trajectory length matches because gwsurrogate
         # subsamples the AB4 startup nodes for both quat and chiA_copr in the
@@ -267,7 +310,6 @@ def forward_remap_t0_to_fref_gwsur_batch(
         ])
         q_norm = np.sqrt(np.sum(q_at_ref * q_at_ref))
         q_ref_out[i] = q_at_ref / max(q_norm, 1e-12)
-        orbphase_at_tref_out[i] = np.interp(t_ref, t_traj, orbphase)
         in_range[i] = True
 
         if progress and (i + 1) % print_step == 0:

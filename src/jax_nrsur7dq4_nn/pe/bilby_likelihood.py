@@ -233,15 +233,16 @@ class JAXGravitationalWaveTransient:
 
         if self._anchor_frame_at_tref:
             if t_ref_M is None:
-                from jax_nrsur7dq4_nn.fref import _omega_to_tref
+                from jax_nrsur7dq4_nn.fref import tref_from_t0_dynamics
 
                 # Backward-compatible fallback for older 16-column parameter
                 # arrays. New converted arrays carry the gwsurrogate-compatible
-                # t_ref computed during the spin remap.
+                # t_ref computed during the spin remap. NRSur7dq4's rule needs
+                # the spins at t_ref, so it is iterated from the omega crossing.
                 omega_ref = jnp.pi * self.reference_frequency * M_total_sec
                 dyn = self.geometric_model.get_dynamics(sur_params)
-                t_ref_M = _omega_to_tref(
-                    dyn["t_native"], dyn["omega"], omega_ref,
+                t_ref_M = tref_from_t0_dynamics(
+                    self.geometric_model, dyn, sur_params[0], omega_ref,
                 )
             anchor = True
         else:
@@ -370,7 +371,7 @@ class JAXGravitationalWaveTransient:
         [q, s1x, s1y, s1z, s2x, s2y, s2z, M_total, d_L, iota, phi_ref,
          ra, dec, psi, t_geo, gmst, (t_ref_M)].
         """
-        from jax_nrsur7dq4_nn.fref import _omega_to_tref
+        from jax_nrsur7dq4_nn.fref import tref_from_t0_dynamics
 
         # Capture all ifo data as closed-over constants
         ifo_names = self.ifo_names
@@ -421,12 +422,13 @@ class JAXGravitationalWaveTransient:
 
             if anchor_frame_at_tref:
                 if t_ref_from_params is None:
-                    # Backward-compatible fallback for older 16-column arrays.
+                    # Backward-compatible fallback for older 16-column arrays:
+                    # NRSur7dq4's reference-time rule, iterated from the
+                    # omega crossing (jit-compatible with a fixed n_safe).
                     omega_ref = jnp.pi * reference_frequency * M_total_sec
                     dyn = model.get_dynamics(sur_params)
-                    t_ref_M = _omega_to_tref(
-                        dyn["t_native"], dyn["omega"], omega_ref,
-                        n_safe=n_safe,
+                    t_ref_M = tref_from_t0_dynamics(
+                        model, dyn, q, omega_ref, n_safe=n_safe,
                     )
                 else:
                     t_ref_M = t_ref_from_params

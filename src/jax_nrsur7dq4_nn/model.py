@@ -95,6 +95,17 @@ def _group_pieces_by_arch(
     return [buckets[sig] for sig in order]
 
 
+def _value_at_tref(
+    y64: Float[Array, " T"],
+    t_native: Float[Array, " T"],
+    t_ref: float | Array,
+) -> Array:
+    """Cubic-spline value of a native-grid series at ``t_ref`` (float64 scalar)."""
+    coeffs = _build_spline_coeffs(t_native, y64)
+    t_ref_arr = jnp.atleast_1d(jnp.asarray(t_ref, dtype=jnp.float64))
+    return _eval_spline(t_ref_arr, t_native, y64, coeffs)[0]
+
+
 def _shift_orbphase_to_tref(
     orbphase64: Float[Array, " T"],
     t_native: Float[Array, " T"],
@@ -102,70 +113,66 @@ def _shift_orbphase_to_tref(
 ) -> Float[Array, " T"]:
     """Shift orbphase so that ``orbphase(t_ref) = 0``.
 
-    Matches NRSur7dq4's ``dynamics_sur(t_ref=...)`` convention.  The shift
-    enters the Wigner-D rotation as a per-mode factor ``e^{-i m δ}``, which
-    is what makes the resulting inertial-frame modes agree with NRSur7dq4
-    mode-by-mode.
+    Matches NRSur7dq4's ``dynamics_sur(t_ref=...)`` convention for the orbital
+    phase. On its own this is only the phase half of the re-anchoring; for
+    precessing systems the frame must be re-anchored consistently, see
+    :func:`_shift_quat_to_tref`.
     """
-    coeffs = _build_spline_coeffs(t_native, orbphase64)
-    t_ref_arr = jnp.atleast_1d(jnp.asarray(t_ref, dtype=jnp.float64))
-    phi_at_tref = _eval_spline(t_ref_arr, t_native, orbphase64, coeffs)[0]
-    return orbphase64 - phi_at_tref
+    return orbphase64 - _value_at_tref(orbphase64, t_native, t_ref)
+
+
+def _quat_mul(a: Array, b: Array) -> Array:
+    """Hamilton product ``a ⊗ b`` of (4,) or (4, T) quaternions (w, x, y, z)."""
+    return jnp.stack([
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ], axis=0)
 
 
 def _shift_quat_to_tref(
     quat: Float[Array, "4 T"],
     t_native: Float[Array, " T"],
     t_ref: float | Array,
+    delta: float | Array,
 ) -> Float[Array, "4 T"]:
-    """Apply ``q_new(t) = q(t_ref)⁻¹ ⊗ q(t)`` so ``q_new(t_ref) = identity``.
+    """Re-anchor the frame at ``t_ref``: ``q'(t) = (q_ref ⊗ R_z(δ))⁻¹ ⊗ q(t) ⊗ R_z(δ)``.
 
-    Matches NRSur7dq4's ``dynamics_sur(t_ref=...)`` convention, which
-    initialises the integrator with ``q(t_ref) = [1, 0, 0, 0]``.  Our NN
-    produces ``q(t)`` in a frame anchored at ``t[0] = identity``; when the
-    caller specifies a ``t_ref``, the inertial frame expected downstream is
-    anchored at ``t_ref`` instead.  For precessing systems these two frames
-    differ by a rigid rotation ``q(t_ref)⁻¹`` — applying it from the left
-    realigns every Cayley-Klein rotation so the inertial modes come out in
-    the ``t_ref``-aligned frame.
+    The network predicts the frame dynamics in the gauge ``q(t[0]) = 1``,
+    ``orbphase(t[0]) = 0``. NRSur7dq4 with a reference frequency uses the gauge
+    ``q(t_ref) = 1``, ``orbphase(t_ref) = 0``. With ``δ = orbphase(t_ref)`` and
+    ``q_ref = q(t_ref)`` in the network's gauge, the change of gauge is
+
+    * ``orbphase' = orbphase - δ`` (:func:`_shift_orbphase_to_tref`), and
+    * ``q' = (q_ref ⊗ R_z(δ))⁻¹ ⊗ q ⊗ R_z(δ)`` (this function),
+
+    so that the total co-orbital-to-inertial rotation becomes
+    ``q' ⊗ R_z(orbphase') = R_z(-δ) ⊗ q_ref⁻¹ ⊗ [q ⊗ R_z(orbphase)]``: a
+    *constant* rotation of the inertial frame that puts ``z`` along the orbital
+    angular momentum and ``x`` along the separation vector at ``t_ref``, the LAL
+    source frame. The right factor ``R_z(δ)`` relabels the co-precessing x axis;
+    the left factor moves the inertial frame.
+
+    Applying ``q_ref⁻¹`` alone (the convention before this fix) puts the phase
+    shift in the co-orbital frame instead, which is exact only for
+    non-precessing systems.
     """
-    # Normalise (per-column).  All of this happens in float64 to keep the
-    # frame rotation as close to a no-op as possible for non-precessing
-    # configurations where the NN's quaternion is already ~identity with
-    # ~1e-4 float32 residuals.
+    # Float64 throughout: the frame rotation must be close to a no-op for
+    # non-precessing configurations whose float32 quaternion is ~identity.
     quat64 = quat.astype(jnp.float64)
     norm = jnp.sqrt(jnp.sum(quat64 * quat64, axis=0, keepdims=True))
     quat_n = quat64 / jnp.maximum(norm, 1e-12)
 
-    # Spline-interpolate each component at t_ref (float64)
-    t_ref_arr = jnp.atleast_1d(jnp.asarray(t_ref, dtype=jnp.float64))
-    q_ref_parts = []
-    for i in range(4):
-        yi = quat_n[i]
-        c = _build_spline_coeffs(t_native, yi)
-        q_ref_parts.append(_eval_spline(t_ref_arr, t_native, yi, c)[0])
-    q_ref = jnp.stack(q_ref_parts)
+    q_ref = jnp.stack([_value_at_tref(quat_n[i], t_native, t_ref) for i in range(4)])
     q_ref = q_ref / jnp.maximum(jnp.linalg.norm(q_ref), 1e-12)
 
-    # Unit-quaternion inverse = conjugate: (w, -x, -y, -z)
-    w1 = q_ref[0]
-    x1 = -q_ref[1]
-    y1 = -q_ref[2]
-    z1 = -q_ref[3]
-
-    # Hamilton product: q_new = q_ref⁻¹ ⊗ q(t), broadcast over T.
-    # Left-multiplication is the correct frame-change direction: if q(t)
-    # represents the rotation from the co-precessing frame to the NN's
-    # inertial frame (anchored at t[0]), pre-composing with q(t_ref)⁻¹
-    # produces the rotation to a new inertial frame aligned with the
-    # co-precessing frame at t_ref, i.e. q_new(t_ref) = I as required by
-    # NRSur7dq4's dynamics_sur(t_ref=...).
-    w2, x2, y2, z2 = quat64[0], quat64[1], quat64[2], quat64[3]
-    w = w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2
-    x = w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2
-    y = w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2
-    z = w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2
-    return jnp.stack([w, x, y, z], axis=0).astype(quat.dtype)
+    half = 0.5 * jnp.asarray(delta, dtype=jnp.float64)
+    rz = jnp.stack([jnp.cos(half), 0.0 * half, 0.0 * half, jnp.sin(half)])
+    qr = _quat_mul(q_ref, rz)
+    left = jnp.stack([qr[0], -qr[1], -qr[2], -qr[3]])        # unit-quaternion inverse
+    out = _quat_mul(_quat_mul(left[:, None], quat64), rz[:, None])
+    return out.astype(quat.dtype)
 
 
 # ── Sub-module types ──────────────────────────────────────────────────────
@@ -659,21 +666,20 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
             self.quat.output_mean, self.quat.output_std,
             self.quat.n_channels, self.quat.n_time,
         )  # (4, T)
-        if t_ref is not None and anchor_frame_at_tref:
-            quat_out = _shift_quat_to_tref(quat_out, self.t_native, t_ref)
 
         # 5. Integrate omega → orbital phase via precomputed linear operator
         #    orbphase[i] = integral of omega from t[0] to t[i].
-        #    When t_ref is given, also match NRSur7dq4's dynamics_sur(t_ref=...)
-        #    convention, which initialises orbphase(t_ref)=0 AND
-        #    quat(t_ref)=identity.  The orbphase shift enters Wigner-D as
-        #    per-mode e^{-imδ}; the quaternion right-multiplication (gated by
-        #    anchor_frame_at_tref) is a rigid rotation of the inertial frame.
+        #    When t_ref is given, change to NRSur7dq4's dynamics_sur(t_ref=...)
+        #    gauge, orbphase(t_ref) = 0 and quat(t_ref) = identity. With
+        #    δ = orbphase(t_ref), the frame shift (gated by
+        #    anchor_frame_at_tref) needs δ, so it is applied here, after the
+        #    phase integration. See _shift_quat_to_tref for the derivation.
         orbphase64 = omega.astype(jnp.float64) @ self.phase_matrix.T
         if t_ref is not None:
-            orbphase64 = _shift_orbphase_to_tref(
-                orbphase64, self.t_native, t_ref,
-            )
+            delta = _value_at_tref(orbphase64, self.t_native, t_ref)
+            if anchor_frame_at_tref:
+                quat_out = _shift_quat_to_tref(quat_out, self.t_native, t_ref, delta)
+            orbphase64 = orbphase64 - delta
         orbphase = orbphase64.astype(jnp.float32)  # (T,)
 
         # 6. Co-orbital modes → (21, T) complex — stacked banks (one batched
@@ -1055,6 +1061,7 @@ class NRSur7dq4NNModel(eqx.Module):
         inclination: float | Array = 0.0,
         phi_ref: float | Array = 0.0,
         t_ref: float | Array | None = None,
+        anchor_frame_at_tref: bool = False,
     ) -> tuple[Array, Array]:
         """Evaluate the waveform in physical strain units.
 
@@ -1067,6 +1074,12 @@ class NRSur7dq4NNModel(eqx.Module):
             When given, shifts the internal ``orbphase`` so that
             ``orbphase(t_ref) = 0``, matching NRSur7dq4's
             ``dynamics_sur(t_ref=...)`` convention.
+        anchor_frame_at_tref : bool
+            Also re-anchor the frame at ``t_ref`` (``q(t_ref) = identity``).
+            Needed, with ``t_ref`` from the spin solver, to reproduce
+            NRSur7dq4 evaluated with spins at a reference frequency for
+            precessing systems; the phase shift alone is exact only for
+            non-precessing ones.
 
         Returns
         -------
@@ -1075,5 +1088,6 @@ class NRSur7dq4NNModel(eqx.Module):
         """
         hp_dim, hc_dim = self._inner(
             self.t_out_M, params, inclination, phi_ref, t_ref=t_ref,
+            anchor_frame_at_tref=anchor_frame_at_tref,
         )
         return hp_dim * self.amp_scale, hc_dim * self.amp_scale

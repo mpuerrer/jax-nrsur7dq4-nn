@@ -127,14 +127,19 @@ params, info = find_input_spins_at_fref_Hz(
     f_ref_Hz=20.0,         # reference GW frequency in Hz
     M_total_Msun=60.0,     # total mass in solar masses
 )
-hp, hc = model(params)
+hp, hc = model(params, t_ref=info["t_ref"], anchor_frame_at_tref=True)
 ```
 
-This solves for the model input spins such that the predicted spin
-trajectories match the requested values at `f_ref`. Uses Newton's
-method with JAX-computed Jacobians; typically converges in a few
-iterations. Also available: `find_input_spins_at_fref` (geometric
-units) and `find_input_spins_at_tref` (reference time).
+The spins at `f_ref` are in the LAL source frame (orbital angular momentum
+along `z`, separation vector along `x`), as for `gwsurrogate` and
+`lalsimulation`. The solver finds the model input spins whose predicted
+trajectories reach these values at the reference time, using Newton's
+method with JAX-computed Jacobians (with a fixed-spin-magnitude fallback
+for strongly precessing systems). The reference time follows NRSur7dq4's
+own rule, so passing `t_ref` with `anchor_frame_at_tref=True` puts the
+waveform in the same phase and frame as NRSur7dq4 evaluated at `f_ref`.
+Also available: `find_input_spins_at_fref` (geometric units) and
+`find_input_spins_at_tref` (reference time).
 
 ## Waveform modes and dynamics
 
