@@ -5,9 +5,24 @@ Adapted from JaxNRSur (https://github.com/kazewong/JaxNRSur, MIT licence).
 Original author: Kaze Wong.  Modified to remove equinox dependency and
 add multi-channel batch support.
 
-Used here only for output interpolation: mapping from the 230-point native
-NRSur7dq4 time grid to a user-requested uniform grid.  Not used for ODE
-integration (the NN model has no ODE step).
+Two interfaces:
+
+* :func:`interpolate_to_grid` / :func:`_build_spline_coeffs` / :func:`_eval_spline`:
+  general natural cubic spline on any (possibly traced) grid, one tridiagonal
+  solve per channel.  Used for point evaluations of smooth native-grid series
+  (e.g. the orbital phase at ``t_ref``).
+* :func:`natural_spline_sigma_operator` + :func:`spline_eval_weights` +
+  :func:`interpolate_channels`: many channels on the *fixed* native grid.  The
+  second derivatives come from one precomputed (N, N) operator (a matmul, no
+  runtime solve -- tridiagonal solves are latency-bound on GPUs) and the
+  evaluation index/weights are shared across channels.  Used for the output
+  interpolation in ``NRSur7dq4NNModelGeometric.__call__``.
+
+Only smooth series should be interpolated from the 230-point native grid (~9
+nodes per orbit, spacing up to ~37 M): the strain itself gets only ~4.5 samples
+per cycle for m = 2 and ~2.2 for m = 4, and a cubic spline of it is wrong by
+several per cent.  Not used for ODE integration (the NN
+model has no ODE step).
 """
 
 from __future__ import annotations
@@ -15,6 +30,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import lineax as lx
+import numpy as np
 from jaxtyping import Array, Float
 
 
@@ -46,8 +62,10 @@ def _build_spline_coeffs(
     diag      = jnp.concatenate([jnp.ones(1), 2.0 * jnp.ones(N - 2), jnp.ones(1)])
     lower_w   = diff[:-1] / (diff[:-1] + diff[1:])   # (N-2,)
     upper_w   = diff[1:]  / (diff[:-1] + diff[1:])   # (N-2,)
-    lower_diag = jnp.concatenate([lower_w, jnp.ones(1)])
-    upper_diag = jnp.concatenate([jnp.ones(1), upper_w])
+    # Boundary rows are sigma_0 = 0 and sigma_{N-1} = 0 (natural spline): the
+    # off-diagonal entries in rows 0 and N-1 must vanish.
+    lower_diag = jnp.concatenate([lower_w, jnp.zeros(1)])
+    upper_diag = jnp.concatenate([jnp.zeros(1), upper_w])
 
     operator = lx.TridiagonalLinearOperator(diag, lower_diag, upper_diag)
     return lx.linear_solve(operator, rhs).value
@@ -107,3 +125,84 @@ def interpolate_to_grid(
 
     y_out = jax.vmap(_interp_one)(y_flat)      # (K, M)
     return y_out.reshape(shape[:-1] + (t_out.shape[0],))
+
+
+# ── Multi-channel spline on a fixed grid ──────────────────────────────────
+
+def natural_spline_sigma_operator(x: np.ndarray) -> np.ndarray:
+    """Matrix ``K`` with ``sigma = K @ y`` for the natural cubic spline on grid ``x``.
+
+    ``sigma`` are the second derivatives at the nodes (the coefficients of
+    :func:`_build_spline_coeffs`).  Computed once in float64 NumPy for a fixed,
+    concrete grid; applying it is a matmul, so many channels need no solve.
+
+    Parameters
+    ----------
+    x : (N,) strictly increasing node times.
+
+    Returns
+    -------
+    (N, N) float64 array.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    n, h = len(x), np.diff(x)
+    A = np.zeros((n, n))
+    R = np.zeros((n, n))
+    A[0, 0] = A[-1, -1] = 1.0                     # sigma_0 = sigma_{N-1} = 0
+    i = np.arange(1, n - 1)
+    A[i, i - 1], A[i, i], A[i, i + 1] = h[:-1], 2.0 * (h[:-1] + h[1:]), h[1:]
+    R[i, i - 1], R[i, i], R[i, i + 1] = 6.0 / h[:-1], -6.0 / h[:-1] - 6.0 / h[1:], 6.0 / h[1:]
+    return np.linalg.solve(A, R)
+
+
+def spline_eval_weights(
+    x_query: Float[Array, " M"],
+    x_grid: Float[Array, " N"],
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    """Interval indices and weights for evaluating splines on ``x_grid`` at ``x_query``.
+
+    Any cubic spline with node values ``y`` and second derivatives ``sigma``
+    evaluates as ``a*y[il] + b*y[ir] + c*sigma[il] + d*sigma[ir]``; the indices
+    and weights depend only on the grids, so they are shared by all channels.
+    Queries outside ``x_grid`` extrapolate the end intervals' cubics, as
+    :func:`_eval_spline` does.
+
+    Returns
+    -------
+    il, ir : (M,) int arrays, left/right node of each query's interval.
+    a, b, c, d : (M,) float64 weights.
+    """
+    n = x_grid.shape[0]
+    ir = jnp.clip(jnp.searchsorted(x_grid, x_query, side="right"), 1, n - 1)
+    il = ir - 1
+    h = x_grid[ir] - x_grid[il]
+    dl = x_grid[ir] - x_query
+    dr = x_query - x_grid[il]
+    a = dl / h
+    b = dr / h
+    c = (dl ** 3 / h - dl * h) / 6.0
+    d = (dr ** 3 / h - dr * h) / 6.0
+    return il, ir, a, b, c, d
+
+
+def interpolate_channels(
+    y: Float[Array, "C N"],
+    sigma_operator: Float[Array, "N N"],
+    weights: tuple[Array, Array, Array, Array, Array, Array],
+) -> Float[Array, "C M"]:
+    """Natural cubic spline of ``C`` channels from the fixed grid to the query points.
+
+    Parameters
+    ----------
+    y : (C, N) channel values on the grid used to build ``sigma_operator``.
+    sigma_operator : (N, N) from :func:`natural_spline_sigma_operator`.
+    weights : output of :func:`spline_eval_weights` for the same grid.
+
+    Returns
+    -------
+    (C, M) interpolated values; identical (up to round-off) to
+    :func:`interpolate_to_grid` channel by channel.
+    """
+    il, ir, a, b, c, d = weights
+    sigma = y @ sigma_operator.T                  # (C, N)
+    return a * y[:, il] + b * y[:, ir] + c * sigma[:, il] + d * sigma[:, ir]

@@ -234,3 +234,70 @@ def assemble_strain(
     """
     h_total = jnp.einsum('m,mt->t', ylm_vec, h_inertial.astype(ylm_vec.dtype))
     return h_total.real.astype(jnp.float32), (-h_total.imag).astype(jnp.float32)
+
+
+# ── Strain via the m' decomposition (smooth pieces only) ──────────────────
+#
+# The inertial modes are h_lm = sum_m' D^l_{m m'}(q) e^{-i m' phi} h^coorb_{l m'}:
+# the orbital-phase rotation R_z(phi) is diagonal in m'.  Projecting onto the
+# spin-weighted harmonics therefore splits the strain as
+#
+#     h_+ - i h_x = sum_{m'=-4}^{4} e^{-i m' phi(t)} A_{m'}(t),
+#     A_{m'}(t)   = sum_{l, m} Y_lm D^l_{m m'}(q(t)) h^coorb_{l m'}(t).
+#
+# A_{m'} carries only the slow coprecessing-frame rotation and the co-orbital
+# mode evolution, so it -- like phi -- can be cubic-spline interpolated from
+# the sparse native grid.  The strain itself cannot: at ~9 nodes per orbit it
+# gets ~4.5 samples per cycle for m = 2 and ~2.2 for m = 4, so a cubic spline
+# of it is wrong by several per cent.  Interpolating A_{m'}
+# and phi and applying the phase factors on the output grid is exact on the
+# nodes and reproduces rotating on the output grid to round-off, at the cost of
+# a node-grid Wigner-D plus 19 interpolated channels.
+
+def strain_mprime_components(
+    h_coorb: Array,  # (21, T) complex — CANONICAL_MODES order
+    quat: Array,     # (4, T) float — coprecessing-frame quaternion (normalised here)
+    ylm_vec: Array,  # (21,) complex — Y^{-2}_{lm}(iota, pi/2 - phi_ref)
+    wigner_ell2,     # WignerTable for ell=2
+    wigner_ell3,     # WignerTable for ell=3
+    wigner_ell4,     # WignerTable for ell=4
+) -> Array:          # (9, T) complex128, row m' + 4
+    """``A_{m'}(t) = sum_{l,m} Y_lm D^l_{m m'}(q(t)) h^coorb_{l m'}(t)`` for m' = -4..4.
+
+    Uses the same Wigner-D tables and conventions as :func:`rotate_modes` with
+    the orbital phase set to zero; :func:`strain_from_mprime` restores it.
+    """
+    T = h_coorb.shape[1]
+    ra, rb = _cayley_klein(quat, jnp.zeros((T,), dtype=quat.dtype))
+    ylm = ylm_vec.astype(jnp.complex128)
+    A = jnp.zeros((9, T), dtype=jnp.complex128)
+    offset = 0
+    for ell, tbl in ((2, wigner_ell2), (3, wigner_ell3), (4, wigner_ell4)):
+        dim = 2 * ell + 1
+        D = wigner_D_matrix(
+            ra, rb,
+            tbl.ra_idx, tbl.rb_idx, tbl.araSq_idx,
+            tbl.wcoef, tbl.poly, tbl.max_pow,
+        )                                                        # (T, m, m') c128
+        h_block = h_coorb[offset : offset + dim, :].astype(jnp.complex128)
+        contrib = jnp.einsum(
+            "m,tmn,nt->nt", ylm[offset : offset + dim], D, h_block,
+        )                                                        # (m', T)
+        A = A.at[4 - ell : 4 + ell + 1].add(contrib)
+        offset += dim
+    return A
+
+
+def strain_from_mprime(
+    A: Array,         # (9, M) complex, row m' + 4
+    orbphase: Array,  # (M,) float64 orbital phase
+) -> Array:           # (M,) complex128: h_+ - i h_x
+    """Strain ``h_+ - i h_x = sum_{m'} e^{-i m' phi} A_{m'}`` (see :func:`strain_mprime_components`)."""
+    z1 = jnp.exp(-1j * orbphase.astype(jnp.float64))   # e^{-i phi}
+    z2 = z1 * z1
+    z3 = z2 * z1
+    z4 = z2 * z2
+    h = A[4]
+    for k, zk in ((1, z1), (2, z2), (3, z3), (4, z4)):
+        h = h + A[4 + k] * zk + A[4 - k] * jnp.conj(zk)
+    return h

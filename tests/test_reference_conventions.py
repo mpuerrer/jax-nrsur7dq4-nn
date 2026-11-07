@@ -177,7 +177,13 @@ class TestFrefConvention:
 
         mm_fixed = _mismatch(h_gws, h_nn, phase_opt=False)
         print(f"\n  {case} {backend}: fixed-phase mismatch {mm_fixed:.2e} (floor {floor:.2e})")
-        assert mm_fixed < 3 * floor + 2e-5
+        # The f_ref paths add a small residual of their own (spin inversion,
+        # t_ref, anchoring; up to ~9e-5 here, e.g. Newton on strong_q3p5).  It
+        # used to be hidden under a floor inflated to ~1.5e-4 by splining the
+        # strain from the native grid; with the m' assembly the floor is the
+        # network's own error (1e-6 - 5e-5), so the residual needs its own
+        # allowance.  Before the reference-epoch fix these paths were at 1e-2.
+        assert mm_fixed < 3 * floor + 1e-4
 
 
 # ── (4) posterior forward remap ───────────────────────────────────────────

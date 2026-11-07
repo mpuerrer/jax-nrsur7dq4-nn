@@ -162,6 +162,16 @@ The returned arrays are geometric/dimensionless on the native grid (for
 physical strain modes, multiply `h_inertial` by `model.amp_scale`). For only the
 cheaper spin/frequency dynamics (no modes), use `get_dynamics`.
 
+The native grid is sparse: about 9 nodes per orbit, up to ~37 M apart.
+`h_coorb`, `quat` and `orbphase` are smooth and interpolate accurately from it;
+`h_inertial` oscillates at m times the orbital frequency and gets only ~4.5
+samples per cycle for m = 2 and ~2.2 for m = 4 (barely above Nyquist), so a
+cubic spline of it, or of a strain built from it, is wrong by several per cent.
+Do not resample it that way. To resample inertial modes, interpolate `h_coorb`,
+`quat` and `orbphase` and rotate on the fine grid
+(`jax_nrsur7dq4_nn.assembly.rotate_modes`), as gwsurrogate does. The model's
+own strain output interpolates only smooth quantities.
+
 ## Parameter space
 
 | Parameter | Range |

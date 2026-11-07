@@ -119,6 +119,15 @@ MODE_WEAK_NORM_FRACTION = 1e-5
 MKS_TOTAL_MASS_MSUN = 60.0
 MKS_DISTANCE_MPC = 400.0
 
+# Output-interpolation regression.  The strain was once assembled on the 230
+# native nodes (spacing up to ~37 M) and then splined, which aliases the
+# higher modes near merger: flat mismatch 2.5e-4 for this inclined, strongly
+# precessing case, against 1.2e-5 with the m' assembly (the network's own
+# error).  The threshold sits between the two.
+INTERP_CASE = ("strong_q3p5", 3.5, np.array([0.7, 0.0, 0.3]), np.array([-0.1, 0.0, 0.2]))
+INTERP_INCLINATION = np.pi / 3
+INTERP_MISMATCH_THRESHOLD = 5e-5
+
 
 # ── Fixtures ──────────────────────────────────────────────────────────────
 
@@ -352,3 +361,20 @@ def test_hp_hc_mismatch_phase_aligned(label, q, chiA, chiB, jitted_model, gws_su
 
     assert mm_hp < DIAG_THRESHOLD, f"{label}: hp mismatch {mm_hp:.3e}"
     assert mm_hc < DIAG_THRESHOLD, f"{label}: hc mismatch {mm_hc:.3e}"
+
+
+def test_inclined_mismatch_below_strain_interpolation_floor(jitted_model, gws_sur):
+    """Higher modes must not be aliased by interpolating from the native grid."""
+    label, q, chiA, chiB = INTERP_CASE
+    _, h_gws, _ = gws_sur(
+        q, chiA, chiB, f_low=0, times=COMMON_TIMES, units="dimensionless",
+        inclination=INTERP_INCLINATION, phi_ref=0.0,
+    )
+    hp_nn, hc_nn = jitted_model(jnp.array(COMMON_TIMES), jnp.array([q, *chiA, *chiB]),
+                                inclination=INTERP_INCLINATION, phi_ref=0.0)
+    mm = _mismatch(np.asarray(hp_nn), np.asarray(hc_nn), h_gws.real, -h_gws.imag)
+    print(f"\n  {label} (iota=pi/3): mismatch = {mm:.3e}")
+    assert mm < INTERP_MISMATCH_THRESHOLD, (
+        f"{label}: mismatch {mm:.3e} exceeds {INTERP_MISMATCH_THRESHOLD} -- "
+        "is the oscillating strain being interpolated from the native grid?"
+    )

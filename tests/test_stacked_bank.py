@@ -6,8 +6,8 @@ matmuls over a model axis (``StackedPieceMLPBank``) instead of 21 separate
 per-piece GEMMs.  These tests pin that the stacked path stays bit-faithful to
 the original per-piece evaluation:
 
-  * the stacked mode-bank output reproduces a per-piece reference (the exact
-    code that ``model.__call__`` used before stacking) to ~1e-6;
+  * the stacked mode-bank output reproduces a per-piece reference (the
+    per-piece mode evaluation ``model.__call__`` used before stacking) to ~1e-6;
   * the fully assembled waveform reproduces the per-piece reference to ~1e-6;
   * the architecture bucketing is the expected (l=2,3) / (l=4) split and the
     canonical mode ordering is preserved.
@@ -22,7 +22,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from jax_nrsur7dq4_nn.assembly import assemble_strain, rotate_modes
+from jax_nrsur7dq4_nn.assembly import strain_from_mprime, strain_mprime_components
 from jax_nrsur7dq4_nn.harmonics import ylm_vector
 from jax_nrsur7dq4_nn.nn_forward import piece_mlp_forward, tcmlp_forward
 from jax_nrsur7dq4_nn.spline import interpolate_to_grid
@@ -69,16 +69,16 @@ def _call_per_piece(model, t_out, params, incl, phi_ref):
     quat = piece_mlp_forward(pn, model.quat.weights, model.quat.biases,
                              model.quat.output_mean, model.quat.output_std,
                              model.quat.n_channels, model.quat.n_time)
-    orb = (omega.astype(jnp.float64) @ model.phase_matrix.T).astype(jnp.float32)
+    orb64 = omega.astype(jnp.float64) @ model.phase_matrix.T
     h_coorb = _modes_per_piece(model, pn)
-    h_in = rotate_modes(h_coorb, quat, orb,
-                        model.wigner_ell2, model.wigner_ell3, model.wigner_ell4)
+    # m' assembly (steps 7-9 of model.__call__), with the generic per-channel spline
     ylm = ylm_vector(model.mode_list, incl, jnp.pi / 2 - phi_ref)
-    hpn, hcn = assemble_strain(h_in, ylm)
-    hb = jnp.stack([hpn, hcn], axis=0)
-    ho = interpolate_to_grid(t_out.astype(jnp.float64), model.t_native,
-                             hb.astype(jnp.float64))
-    return ho[0].astype(jnp.float32), ho[1].astype(jnp.float32)
+    A = strain_mprime_components(h_coorb, quat, ylm,
+                                 model.wigner_ell2, model.wigner_ell3, model.wigner_ell4)
+    y = jnp.concatenate([A.real, A.imag, orb64[None, :]], axis=0)
+    yo = interpolate_to_grid(t_out.astype(jnp.float64), model.t_native, y)
+    h = strain_from_mprime(yo[:9] + 1j * yo[9:18], yo[18])
+    return h.real.astype(jnp.float32), (-h.imag).astype(jnp.float32)
 
 
 # ── Bucketing / ordering ───────────────────────────────────────────────────

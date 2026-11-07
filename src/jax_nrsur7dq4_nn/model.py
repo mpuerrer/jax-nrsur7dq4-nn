@@ -16,9 +16,16 @@ Data flow
 4. quat  piece → quat  (4, T)
 5. Integrate omega → orbphase (T,) via precomputed phase matrix
 6. mode pieces → h_coorb (21, T) complex (re+im stacked in CANONICAL order)
-7. Wigner-D rotation → h_inertial (21, T) complex
-8. Assemble strain → h_plus_native, h_cross_native (T,)
-9. Cubic spline interpolation to t_out → hp, hc (M,)
+7. Strain components A_m'(t) = Σ_lm Y_lm D^l_mm'(quat) h_coorb_lm' (9, T), m' = -4..4
+8. Cubic spline of A_m' and orbphase from the native grid to t_out
+9. hp - i hc = Σ_m' e^{-i m' orbphase} A_m' on t_out → hp, hc (M,)
+
+Only smooth quantities are interpolated.  The native grid is sparse (~9 nodes
+per orbit, spacing up to ~37 M: ~4.5 samples per cycle for m = 2 and ~2.2 for
+m = 4), so the oscillating strain or inertial modes cannot be splined from it:
+doing so was wrong by several per cent near merger and dominated the error
+against NRSur7dq4 (~1e-4 mismatch) before steps 7-9 were introduced.  ``get_modes`` additionally rotates to the inertial frame on the
+native grid (Wigner-D → h_inertial (21, T)) for diagnostics.
 """
 
 from __future__ import annotations
@@ -30,7 +37,12 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Float
 
-from jax_nrsur7dq4_nn.assembly import assemble_strain, normalize_quat, rotate_modes
+from jax_nrsur7dq4_nn.assembly import (
+    normalize_quat,
+    rotate_modes,
+    strain_from_mprime,
+    strain_mprime_components,
+)
 from jax_nrsur7dq4_nn.harmonics import ylm_vector
 from jax_nrsur7dq4_nn.loader import load_all
 from jax_nrsur7dq4_nn.nn_forward import (
@@ -41,7 +53,9 @@ from jax_nrsur7dq4_nn.nn_forward import (
 from jax_nrsur7dq4_nn.spline import (
     _build_spline_coeffs,
     _eval_spline,
-    interpolate_to_grid,
+    interpolate_channels,
+    natural_spline_sigma_operator,
+    spline_eval_weights,
 )
 
 
@@ -365,6 +379,10 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
     # Precomputed omega-integration matrix: orbphase = omega @ phase_matrix.T
     phase_matrix: Array     # (230, 230) float64
 
+    # Natural-cubic-spline second derivatives on t_native: sigma = y @ spline_sigma_op.T
+    # (output interpolation of the smooth pieces; a matmul, no runtime solve)
+    spline_sigma_op: Array  # (230, 230) float64
+
     # Wigner-D tables for ell = 2, 3, 4
     wigner_ell2: WignerTable
     wigner_ell3: WignerTable
@@ -413,6 +431,9 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         self.param_max = jnp.array(data["param_max"], dtype=jnp.float64)
         self.t_native = jnp.array(data["t_grid"], dtype=jnp.float64)
         self.phase_matrix = jnp.array(data["phase_matrix"], dtype=jnp.float64)
+        self.spline_sigma_op = jnp.asarray(
+            natural_spline_sigma_operator(np.asarray(self.t_native)), dtype=jnp.float64,
+        )
 
         # ── Wigner tables ──────────────────────────────────────────────
         self.wigner_ell2 = WignerTable.from_table_dict(data["wigner_tables"][2])
@@ -603,19 +624,23 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
 
     # ── Forward pass ──────────────────────────────────────────────────────
 
-    def _inertial_modes(
+    def _pieces(
         self,
         params: Float[Array, "7"],
         t_ref: float | Array | None = None,
         anchor_frame_at_tref: bool = False,
     ) -> dict[str, Array]:
-        """Shared forward pass producing the inertial-frame waveform modes.
+        """Shared forward pass: the waveform pieces on the native grid.
 
-        Runs steps 1-7 of the surrogate (spins, omega, quaternion, orbital
-        phase, co-orbital modes, Wigner-D rotation to the inertial frame).
-        Both :meth:`__call__` and :meth:`get_modes` call this method, so the
-        arrays returned here are *exactly* the values that enter the strain
-        projection -- there is no second code path that could drift.
+        Runs steps 1-6 of the surrogate (spins, omega, quaternion, orbital
+        phase, co-orbital modes).  Both :meth:`__call__` and :meth:`get_modes`
+        build on this method, so the pieces that enter the strain are exactly
+        the ones :meth:`get_modes` exposes -- there is no second code path
+        that could drift.
+
+        Returns a dict with ``chiA``, ``chiB``, ``omega``, ``quat_raw`` (the
+        quaternion network output; the rotation normalises it), ``orbphase64``
+        (float64) and ``h_coorb``.
         """
         # 1. Normalise parameters to [-1, 1] in float32
         params64 = params.astype(jnp.float64)
@@ -680,7 +705,6 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
             if anchor_frame_at_tref:
                 quat_out = _shift_quat_to_tref(quat_out, self.t_native, t_ref, delta)
             orbphase64 = orbphase64 - delta
-        orbphase = orbphase64.astype(jnp.float32)  # (T,)
 
         # 6. Co-orbital modes → (21, T) complex — stacked banks (one batched
         #    matmul per layer per architecture bucket, in place of 21 GEMMs).
@@ -691,24 +715,48 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
             params_norm, compute_dtype=self.mode_compute_dtype,
         )  # (21, T) complex64
 
-        # 7. Rotate to inertial frame via Wigner-D
+        return {
+            "chiA": chiA_out,
+            "chiB": chiB_out,
+            "omega": omega,
+            "quat_raw": quat_out,
+            "orbphase64": orbphase64,
+            "h_coorb": h_coorb,
+        }
+
+    def _inertial_modes(
+        self,
+        params: Float[Array, "7"],
+        t_ref: float | Array | None = None,
+        anchor_frame_at_tref: bool = False,
+    ) -> dict[str, Array]:
+        """Native-grid pieces plus the inertial-frame modes (for :meth:`get_modes`).
+
+        Rotates the co-orbital modes to the inertial frame on the native grid
+        (Wigner-D with quaternion and orbital phase).  :meth:`__call__` does
+        not use ``h_inertial``: it oscillates too fast to be interpolated from
+        the native grid (see the module docstring).
+        """
+        p = self._pieces(params, t_ref=t_ref, anchor_frame_at_tref=anchor_frame_at_tref)
+        orbphase = p["orbphase64"].astype(jnp.float32)  # (T,)
+
+        # 7'. Rotate to inertial frame via Wigner-D
         h_inertial = rotate_modes(
-            h_coorb, quat_out, orbphase,
+            p["h_coorb"], p["quat_raw"], orbphase,
             self.wigner_ell2, self.wigner_ell3, self.wigner_ell4,
         )  # (21, T) complex64
 
         return {
             "t_native": self.t_native,
-            "chiA": chiA_out,
-            "chiB": chiB_out,
-            "omega": omega,
+            "chiA": p["chiA"],
+            "chiB": p["chiB"],
+            "omega": p["omega"],
             "orbphase": orbphase,
-            # Unit quaternion actually used by the Wigner-D rotation.  We
-            # normalise here (not before ``rotate_modes`` above, which does its
-            # own normalisation) so the strain path is byte-for-byte unchanged
-            # while the exposed quaternion is the physically meaningful unit one.
-            "quat": normalize_quat(quat_out),
-            "h_coorb": h_coorb,
+            # Unit quaternion actually used by the Wigner-D rotation (which
+            # normalises internally; normalising here keeps the rotation input
+            # unchanged while exposing the physically meaningful unit quaternion).
+            "quat": normalize_quat(p["quat_raw"]),
+            "h_coorb": p["h_coorb"],
             "h_inertial": h_inertial,
         }
 
@@ -721,9 +769,16 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         """Return the intrinsic dynamics and waveform modes on the native grid.
 
         Convenience accessor exposing the internal pieces of the forward pass
-        without the spherical-harmonic projection.  The returned arrays are
-        the identical values used by :meth:`__call__` to build the strain
-        (same code path via :meth:`_inertial_modes`).
+        without the spherical-harmonic projection.  ``chiA``, ``chiB``,
+        ``omega``, ``quat``, ``orbphase`` and ``h_coorb`` are the values
+        :meth:`__call__` builds the strain from (same code path via
+        :meth:`_pieces`; ``__call__`` keeps the orbital phase in float64).
+
+        ``h_inertial`` oscillates at m times the orbital frequency and the
+        native grid gives it only ~4.5 samples per cycle for m = 2 and ~2.2
+        for m = 4: do not spline it to a finer grid (several per cent error).  To resample inertial modes, interpolate the smooth pieces
+        (``h_coorb``, ``quat``, ``orbphase``) and rotate on the fine grid
+        (:func:`jax_nrsur7dq4_nn.assembly.rotate_modes`), as gwsurrogate does.
 
         Parameters
         ----------
@@ -741,7 +796,8 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         ``quat``  (4, T) float32 -- unit coprecessing-frame quaternion
         (w, x, y, z); the normalised quaternion used by the Wigner-D rotation.
         ``h_coorb``  (21, T) complex64 -- co-orbital-frame modes.
-        ``h_inertial``  (21, T) complex64 -- inertial-frame modes.
+        ``h_inertial``  (21, T) complex64 -- inertial-frame modes on the
+        native grid (diagnostic; see above).
 
         Mode rows follow ``self.mode_list`` ((l, m) ordering).
         """
@@ -788,27 +844,35 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
 
         Returns
         -------
-        hp, hc : (M,) float32 polarizations interpolated onto t_out.
+        hp, hc : (M,) float32 polarizations on t_out.  Only smooth pieces
+            are interpolated from the native grid; the orbital-phase factors
+            are applied on t_out (steps 7-9 of the module docstring).
         """
-        d = self._inertial_modes(
+        p = self._pieces(
             params, t_ref=t_ref, anchor_frame_at_tref=anchor_frame_at_tref,
         )
 
-        # 8. Spin-weighted spherical harmonics and strain projection
-        # gwsurrogate / LAL convention: azimuthal angle is pi/2 - phi_ref,
-        # not phi_ref directly (see gwsurrogate surrogate.py line ~2090).
+        # 7. Spin-weighted spherical harmonics and the m' components of the
+        #    strain on the native grid.  gwsurrogate / LAL convention: the
+        #    azimuthal angle is pi/2 - phi_ref, not phi_ref directly (see
+        #    gwsurrogate surrogate.py line ~2090).
         ylm = ylm_vector(self.mode_list, inclination, jnp.pi / 2 - phi_ref)  # (21,) complex64
-        h_plus_nat, h_cross_nat = assemble_strain(d["h_inertial"], ylm)  # (T,) float32
+        A = strain_mprime_components(
+            p["h_coorb"], p["quat_raw"], ylm,
+            self.wigner_ell2, self.wigner_ell3, self.wigner_ell4,
+        )  # (9, T) complex128
 
-        # 9. Interpolate to requested time array
-        h_both = jnp.stack([h_plus_nat, h_cross_nat], axis=0)  # (2, T)
-        h_out = interpolate_to_grid(
-            t_out.astype(jnp.float64),
-            self.t_native,
-            h_both.astype(jnp.float64),
-        )  # (2, M)
+        # 8. Interpolate the smooth A_m' and orbital phase to t_out
+        y_nat = jnp.concatenate(
+            [A.real, A.imag, p["orbphase64"][None, :]], axis=0,
+        )  # (19, T) float64
+        weights = spline_eval_weights(t_out.astype(jnp.float64), self.t_native)
+        y_out = interpolate_channels(y_nat, self.spline_sigma_op, weights)  # (19, M)
 
-        return h_out[0].astype(jnp.float32), h_out[1].astype(jnp.float32)
+        # 9. Restore the orbital-phase factors on t_out: hp - i hc
+        h = strain_from_mprime(y_out[:9] + 1j * y_out[9:18], y_out[18])  # (M,) c128
+
+        return h.real.astype(jnp.float32), (-h.imag).astype(jnp.float32)
 
 
 # ── Physical-units wrapper ────────────────────────────────────────────────
