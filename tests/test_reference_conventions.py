@@ -331,3 +331,14 @@ class TestGenerateWaveformStart:
         # the network's own omega crossing was off by up to ~280 M for these systems
         assert abs(t_s[0] / Msec - t_low) < 2.0
         assert np.all(np.isfinite(np.asarray(hp)))
+
+
+def test_numpy_rule_matches_jax_rule(dyn_sur):
+    from jax_nrsur7dq4_nn.nrsur_tref import tref_nrsur_np
+
+    q, A, B = _random_configs(200, seed=11)
+    for w in (0.022, 0.05):
+        t_np = np.array([tref_nrsur_np(q[k], A[k], B[k], w) for k in range(len(q))])
+        t_gws = np.array([dyn_sur._get_t_from_omega(w, q[k], A[k], B[k], 0.0, None)
+                          for k in range(len(q))])
+        assert np.max(np.abs(t_np - t_gws)) < 1e-9

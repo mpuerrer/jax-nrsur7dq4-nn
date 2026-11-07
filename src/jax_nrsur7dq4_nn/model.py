@@ -916,7 +916,7 @@ def generate_waveform(
         from jax_nrsur7dq4_nn.fref import (
             _coorb_spins_at_time, _safe_inspiral_range, tref_from_t0_dynamics,
         )
-        from jax_nrsur7dq4_nn.nrsur_tref import omega_frozen_nodes, tref_nrsur
+        from jax_nrsur7dq4_nn.nrsur_tref import omega_frozen_nodes_np, tref_nrsur_np
 
         omega_low = float(np.pi * f_low * t_scale)
         dyn = model.get_dynamics(params)
@@ -936,8 +936,8 @@ def generate_waveform(
         if t_ref is not None:
             # spins frozen at the reference epoch, as gwsurrogate with f_ref set
             chi6 = np.asarray(_coorb_spins_at_time(model, dyn, jnp.asarray(t_ref, jnp.float64)))
-            if omega_low > float(omega_frozen_nodes(q, chi6[:3], chi6[3:])[0]):
-                t_start_M = float(tref_nrsur(q, chi6[:3], chi6[3:], omega_low))
+            if omega_low > float(omega_frozen_nodes_np(q, chi6[:3], chi6[3:])[0]):
+                t_start_M = tref_nrsur_np(float(q), chi6[:3], chi6[3:], omega_low)
         elif omega_low > float(dyn["omega"][0]):
             # spins at the start itself (gwsurrogate with f_ref = f_low)
             t_start_M = max(float(tref_from_t0_dynamics(model, dyn, q, omega_low)),
