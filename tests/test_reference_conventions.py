@@ -309,3 +309,36 @@ class TestLalTdSource:
             a, b = lal_fd[pol][band], gws_fd[pol][band]
             mm = 1 - np.vdot(a, b).real / np.sqrt(np.vdot(a, a).real * np.vdot(b, b).real)
             assert mm < 1e-6, (pol, mm)
+
+
+# ── (8) generate_waveform starts at NRSur7dq4's t_low ─────────────────────
+
+class TestGenerateWaveformStart:
+    @pytest.mark.parametrize("case", list(PRECESSING))
+    def test_f_low_start_matches_gwsurrogate(self, model, dyn_sur, case):
+        from jax_nrsur7dq4_nn.model import generate_waveform
+        from jax_nrsur7dq4_nn.pe.spin_remap_gwsur import find_input_spins_gwsur
+
+        q, A, B = PRECESSING[case]
+        M = 71.0
+        Msec = M * MTSUN_SI
+        f_low, f_ref = 20.0, 25.0
+        params, info = find_input_spins_gwsur(dyn_sur, q, A, B, f_ref, M)
+        t_s, hp, hc = generate_waveform(model, jnp.asarray(params), M, 400.0, f_low=f_low,
+                                        t_ref=info["t_ref"], anchor_frame_at_tref=True)
+        t_low = dyn_sur._get_t_from_omega(np.pi * f_low * Msec, q, A, B, 0.0, None)
+        # network spin error at t_ref, amplified by the rule's sensitivity, limits this;
+        # the network's own omega crossing was off by up to ~280 M for these systems
+        assert abs(t_s[0] / Msec - t_low) < 2.0
+        assert np.all(np.isfinite(np.asarray(hp)))
+
+
+def test_numpy_rule_matches_jax_rule(dyn_sur):
+    from jax_nrsur7dq4_nn.nrsur_tref import tref_nrsur_np
+
+    q, A, B = _random_configs(200, seed=11)
+    for w in (0.022, 0.05):
+        t_np = np.array([tref_nrsur_np(q[k], A[k], B[k], w) for k in range(len(q))])
+        t_gws = np.array([dyn_sur._get_t_from_omega(w, q[k], A[k], B[k], 0.0, None)
+                          for k in range(len(q))])
+        assert np.max(np.abs(t_np - t_gws)) < 1e-9

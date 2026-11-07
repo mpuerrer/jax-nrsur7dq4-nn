@@ -89,7 +89,9 @@ def tref_nrsur(q, chiA, chiB, omega_ref) -> Array:
     ``omega_j > omega_ref``, then linear interpolation in ``(omega, t)``.
     Traceable under ``jit``/``vmap`` and piecewise differentiable in the inputs.
     Domain checks need concrete values; call :func:`check_omega_ref` outside
-    ``jit`` where an out-of-range ``omega_ref`` must raise.
+    ``jit`` where an out-of-range ``omega_ref`` must raise. Like the rest of the
+    package, it needs JAX's 64-bit mode; for concrete inputs,
+    :func:`tref_nrsur_np` is always float64.
 
     Parameters
     ----------
@@ -111,6 +113,35 @@ def tref_nrsur(q, chiA, chiB, omega_ref) -> Array:
     return (t0 * (w1 - omega_ref) + t1 * (omega_ref - w0)) / (w1 - w0)
 
 
+def omega_frozen_nodes_np(q: float, chiA, chiB) -> np.ndarray:
+    """NumPy (always float64) version of :func:`omega_frozen_nodes`.
+
+    For concrete inputs outside ``jit``; independent of JAX's x64 setting.
+    """
+    fits = load_omega_fits()
+    chiA = np.asarray(chiA, dtype=np.float64)
+    chiB = np.asarray(chiB, dtype=np.float64)
+    q = float(q)
+    eta = q / (1.0 + q) ** 2
+    chi_wt = (q * chiA[2] + chiB[2]) / (1.0 + q)
+    chi_hat = (chi_wt - 38.0 * eta / 113.0 * (chiA[2] + chiB[2])) / (1.0 - 76.0 * eta / 113.0)
+    xi = np.array([float(fits["q_fit_offset"]) + float(fits["q_fit_slope"]) * np.log(q),
+                   chiA[0], chiA[1], chi_hat, chiB[0], chiB[1], 0.5 * (chiA[2] - chiB[2])])
+    powers = np.stack([np.ones_like(xi), xi, xi * xi, xi * xi * xi], axis=-1)
+    terms = powers[np.arange(7), fits["orders"].astype(np.intp)]
+    return np.sum(fits["coefs"] * np.prod(terms, axis=-1), axis=-1)
+
+
+def tref_nrsur_np(q: float, chiA, chiB, omega_ref: float) -> float:
+    """NumPy (always float64) version of :func:`tref_nrsur` for concrete inputs."""
+    t_full = load_omega_fits()["t_full"]
+    w = omega_frozen_nodes_np(q, chiA, chiB)
+    above = np.nonzero(w[1:] > omega_ref)[0]
+    j = int(above[0]) + 1 if len(above) else len(w) - 1
+    return float((t_full[j - 1] * (w[j] - omega_ref) + t_full[j] * (omega_ref - w[j - 1]))
+                 / (w[j] - w[j - 1]))
+
+
 def check_omega_ref(q, chiA, chiB, omega_ref) -> None:
     """Raise ``WaveformDomainError`` where gwsurrogate would refuse ``omega_ref``.
 
@@ -126,7 +157,7 @@ def check_omega_ref(q, chiA, chiB, omega_ref) -> None:
         raise WaveformDomainError(
             f"omega_ref={omega_ref:.4f} > {float(fits['omega_ref_max']):.4f}, too large "
             "for NRSur7dq4.")
-    w = np.asarray(omega_frozen_nodes(q, chiA, chiB))
+    w = omega_frozen_nodes_np(q, chiA, chiB)
     if omega_ref < w[0]:
         raise WaveformDomainError(
             f"omega_ref={omega_ref:.5f} is below the starting orbital frequency "
@@ -149,5 +180,5 @@ def rotate_spin(chi, phase):
     return jnp.stack([chi[0] * c + chi[1] * s, -chi[0] * s + chi[1] * c, chi[2]])
 
 
-__all__ = ["load_omega_fits", "omega_frozen_nodes", "tref_nrsur", "check_omega_ref",
-           "rotate_spin"]
+__all__ = ["load_omega_fits", "omega_frozen_nodes", "omega_frozen_nodes_np", "tref_nrsur",
+           "tref_nrsur_np", "check_omega_ref", "rotate_spin"]

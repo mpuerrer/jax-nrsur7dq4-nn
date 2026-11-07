@@ -23,7 +23,7 @@ from jax_nrsur7dq4_nn.fref import WaveformDomainError
 from scipy.interpolate import CubicSpline
 
 from jax_nrsur7dq4_nn.constants import MTSUN_SI as _MTSUN_SI
-from jax_nrsur7dq4_nn.nrsur_tref import tref_nrsur
+from jax_nrsur7dq4_nn.nrsur_tref import tref_nrsur_np
 
 
 def _rotate_spin(chi, phase: float) -> np.ndarray:
@@ -283,7 +283,7 @@ def forward_remap_t0_to_fref_gwsur_batch(
 
         def g(t):
             cA, cB, _ = coorb_at(t)
-            return float(tref_nrsur(q_i, cA, cB, omega_ref)) - t
+            return tref_nrsur_np(q_i, cA, cB, omega_ref) - t
 
         # Secant iteration on g(t) = 0 (a plain fixed-point iteration contracts
         # only by ~0.5 per step because the co-orbital spins rotate with the orbit).

@@ -823,6 +823,7 @@ def generate_waveform(
     inclination: float | Array = 0.0,
     phi_ref: float | Array = 0.0,
     t_ref: float | Array | None = None,
+    anchor_frame_at_tref: bool = False,
 ) -> tuple[np.ndarray, Array, Array]:
     """Generate a waveform in physical (SI) units.
 
@@ -848,13 +849,25 @@ def generate_waveform(
         i.e. a 4096 Hz sample rate).
     f_low : float or None
         Lower frequency cutoff in Hz.  When given, the output waveform
-        starts at the time when the instantaneous GW frequency first
-        reaches *f_low*; earlier data are discarded.  If *None*, the
-        full native grid is used (starting at t ≈ −4300 M).
+        starts at NRSur7dq4's start time for *f_low* (gwsurrogate/LAL
+        ``t_low``), earlier data are discarded.  That time follows
+        NRSur7dq4's frozen-spin rule (:func:`jax_nrsur7dq4_nn.nrsur_tref.tref_nrsur`):
+        with ``t_ref`` given, the rule uses the spins at ``t_ref`` (as
+        gwsurrogate does with ``f_ref`` set); without, the spins at the start
+        itself, i.e. ``t_low`` solves ``t = rule(chi_coorb(t))`` (gwsurrogate
+        with ``f_ref = f_low``).  If *f_low* lies below the surrogate's start
+        frequency, or is *None*, the full native grid is used (from
+        t ≈ −4300 M).
     inclination : float or Array
         Inclination angle in radians (default 0 = face-on).
     phi_ref : float or Array
         Reference azimuthal angle in radians (default 0).
+    t_ref : float, Array or None
+        Reference time in units of M (e.g. ``info["t_ref"]`` from the spin
+        solvers), see :meth:`NRSur7dq4NNModelGeometric.__call__`.
+    anchor_frame_at_tref : bool
+        Also re-anchor the frame at ``t_ref``; needed with ``t_ref`` to
+        reproduce NRSur7dq4 at a reference frequency for precessing systems.
 
     Returns
     -------
@@ -900,7 +913,10 @@ def generate_waveform(
         # The GW frequency is f_GW = omega / (pi * t_scale) [Hz], so the
         # orbital frequency corresponding to f_low is:
         #   omega_low = pi * f_low * t_scale  [rad/M]
-        from jax_nrsur7dq4_nn.fref import _omega_to_tref, _safe_inspiral_range
+        from jax_nrsur7dq4_nn.fref import (
+            _coorb_spins_at_time, _safe_inspiral_range, tref_from_t0_dynamics,
+        )
+        from jax_nrsur7dq4_nn.nrsur_tref import omega_frozen_nodes_np, tref_nrsur_np
 
         omega_low = float(np.pi * f_low * t_scale)
         dyn = model.get_dynamics(params)
@@ -913,19 +929,27 @@ def generate_waveform(
                 f"M_total={M_total_Msun} Msun.  Use a lower f_low."
             )
 
-        if omega_low > float(dyn["omega"][0]):
-            # f_low is within the model's frequency range — crop to that time
-            t_start_M = float(
-                _omega_to_tref(dyn["t_native"], dyn["omega"], omega_low,
-                               n_safe=n_safe)
-            )
+        # NRSur7dq4's start time for omega_low (gwsurrogate's t_low). It is
+        # NRSur7dq4's frozen-spin rule, not the crossing of the predicted
+        # omega(t), which differs by up to ~10 M for precessing systems.
+        q = params[0]
+        if t_ref is not None:
+            # spins frozen at the reference epoch, as gwsurrogate with f_ref set
+            chi6 = np.asarray(_coorb_spins_at_time(model, dyn, jnp.asarray(t_ref, jnp.float64)))
+            if omega_low > float(omega_frozen_nodes_np(q, chi6[:3], chi6[3:])[0]):
+                t_start_M = tref_nrsur_np(float(q), chi6[:3], chi6[3:], omega_low)
+        elif omega_low > float(dyn["omega"][0]):
+            # spins at the start itself (gwsurrogate with f_ref = f_low)
+            t_start_M = max(float(tref_from_t0_dynamics(model, dyn, q, omega_low)),
+                            t_start_M)
         # else: f_low is below the starting frequency; use full native grid
 
     # Build output time grid in geometric units
     t_out_M = jnp.arange(t_start_M, t_end_M, dt_M)
 
     # Evaluate dimensionless strain
-    hp_dim, hc_dim = model(t_out_M, params, inclination, phi_ref, t_ref=t_ref)
+    hp_dim, hc_dim = model(t_out_M, params, inclination, phi_ref, t_ref=t_ref,
+                           anchor_frame_at_tref=anchor_frame_at_tref)
 
     # Physical time array in seconds (merger near t ≈ 0)
     times_s = np.asarray(t_out_M) * t_scale
