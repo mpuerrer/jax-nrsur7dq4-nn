@@ -200,7 +200,11 @@ pip install -e ".[dev]"
 **Model weights.** The trained weights (`NRSur7dq4_NN.h5`, ~221 MB) are
 distributed separately, not in git, via Zenodo:
 [10.5281/zenodo.21177182](https://doi.org/10.5281/zenodo.21177182) (concept DOI,
-resolves to the latest version). Download the file, then point the library at it
+resolves to the latest version). Use version 1.1 or later of the weights
+([10.5281/zenodo.24612791](https://doi.org/10.5281/zenodo.24612791)): version 1.0
+is inaccurate where both spins point nearly along the orbital angular momentum
+with |χ| close to 0.8 at q near 1 or 4. The test suite's reference waveforms are
+generated with version 1.1. Download the file, then point the library at it
 with either:
 
 ```bash
