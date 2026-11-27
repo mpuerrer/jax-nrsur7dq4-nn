@@ -283,6 +283,40 @@ class TestFindInputSpinsAtFrefHz:
         assert "M_total_Msun" in info_Hz
 
 
+class TestZeroSpin:
+    """A spin that is exactly zero at the reference stays exactly zero.
+
+    Spin-norm projection maps a zero input spin to a zero trajectory with zero
+    derivative, so the Newton Jacobian is singular there; the solvers must
+    still return (no NaN from a singular solve) and keep that spin at zero.
+    """
+
+    @pytest.mark.parametrize("chiA,chiB", [
+        ([0.5, 0.2, 0.1], [0.0, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [0.3, -0.2, 0.1]),
+        ([0.0, 0.0, 0.4], [0.0, 0.0, 0.0]),
+    ])
+    def test_fref_Hz(self, model, chiA, chiB):
+        params, info = find_input_spins_at_fref_Hz(
+            model, 2.0, jnp.asarray(chiA), jnp.asarray(chiB),
+            f_ref_Hz=20.0, M_total_Msun=60.0)
+        p = np.asarray(params, dtype=np.float64)
+        assert info["converged"]
+        assert np.all(np.isfinite(p))
+        for got, want in ((p[1:4], chiA), (p[4:7], chiB)):
+            if not np.any(want):
+                assert np.all(got == 0.0)
+            else:
+                assert abs(np.linalg.norm(got) - np.linalg.norm(want)) < 1e-4
+
+    def test_tref(self, model):
+        params, info = find_input_spins_at_tref(
+            model, 2.0, jnp.asarray([0.5, 0.2, 0.1]), jnp.zeros(3), t_ref=-3000.0)
+        p = np.asarray(params, dtype=np.float64)
+        assert info["converged"]
+        assert np.all(p[4:7] == 0.0)
+
+
 class TestPhysicalModel:
     def test_readme_fref_example(self, h5_path):
         """The README example: physical-units model, Hz solver, anchored call."""

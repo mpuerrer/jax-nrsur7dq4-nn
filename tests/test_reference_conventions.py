@@ -348,3 +348,28 @@ def test_numpy_rule_matches_jax_rule(dyn_sur):
         t_gws = np.array([dyn_sur._get_t_from_omega(w, q[k], A[k], B[k], 0.0, None)
                           for k in range(len(q))])
         assert np.max(np.abs(t_np - t_gws)) < 1e-9
+
+
+def test_forward_remap_flags_tref_before_grid_start(model):
+    """in_range must be False whenever t_ref falls before t_native[0].
+
+    NRSur7dq4's frozen-spin rule can place t_ref slightly before the first node
+    for omega_ref just above the network's omega(t[0]); the remap would then read
+    the end cubic past the grid, and gwsurrogate rejects such points.
+    """
+    from jax_nrsur7dq4_nn.forward_remap import forward_remap_t0_to_fref_batch
+
+    rng = np.random.default_rng(3)
+    P, Ms = [], []
+    for _ in range(200):
+        q = rng.uniform(1, 4)
+        v = rng.normal(size=6)
+        a = v[:3] / np.linalg.norm(v[:3]) * rng.uniform(0, 0.8)
+        b = v[3:] / np.linalg.norm(v[3:]) * rng.uniform(0, 0.8)
+        p = np.r_[q, a, b]
+        w0 = float(model.get_dynamics(jnp.asarray(p))["omega"][0])
+        P.append(p)
+        Ms.append(w0 * (1 + rng.uniform(0.0, 0.03)) / (np.pi * 20.0 * MTSUN_SI))
+    out = forward_remap_t0_to_fref_batch(model, np.array(P), np.array(Ms), 20.0)
+    t0 = float(model.t_native[0])
+    assert not np.any(out["in_range"] & (out["t_ref_M"] < t0))
