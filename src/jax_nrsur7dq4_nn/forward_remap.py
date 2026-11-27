@@ -297,8 +297,12 @@ def forward_remap_t0_to_fref_batch(
     # Per-sample lower bound: the NN's omega(t) starts at omega_min, so
     # f_ref values below this correspond to times before t_native[0].
     # Linear interpolation clamps to the boundary in that case, which is
-    # not a valid spin remap — flag and let the caller decide.
-    in_range_lower = omega_ref_per_sample >= omega_min_np
+    # not a valid spin remap — flag and let the caller decide. t_ref itself
+    # comes from NRSur7dq4's frozen-spin rule, which can put it slightly before
+    # t_native[0] even when omega_ref >= omega_min; flag that too (the remap
+    # would read the end cubic past the grid, and gwsurrogate rejects it).
+    t_start = float(np.asarray(model.t_native)[0])
+    in_range_lower = (omega_ref_per_sample >= omega_min_np) & (t_ref_np >= t_start)
     in_range = in_range_lower & in_range_upper
 
     return {

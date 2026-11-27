@@ -327,9 +327,15 @@ def _solve_newton(
             break
 
         J = jac_fn(chi).astype(jnp.float64)  # (6, 6)
-        try:
-            delta = jnp.linalg.solve(J, r)
-        except Exception:
+        # jnp.linalg.solve does not raise on a singular J; it returns inf/NaN.
+        # J is singular whenever a spin is exactly zero: spin-norm projection
+        # maps a zero input spin to a zero trajectory with zero derivative, so
+        # that spin's rows and columns vanish. The minimum-norm least-squares
+        # step then leaves the zero spin at zero and solves for the other.
+        delta = jnp.linalg.solve(J, r)
+        if not bool(jnp.all(jnp.isfinite(delta))):
+            delta = jnp.linalg.lstsq(J, r)[0]
+        if not bool(jnp.all(jnp.isfinite(delta))):
             warnings.warn(
                 "Jacobian is singular at Newton iteration "
                 f"{i}. Returning current best estimate.",

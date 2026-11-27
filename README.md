@@ -162,6 +162,12 @@ The returned arrays are geometric/dimensionless on the native grid (for
 physical strain modes, multiply `h_inertial` by `model.amp_scale`). For only the
 cheaper spin/frequency dynamics (no modes), use `get_dynamics`.
 
+The spin trajectories are in the co-precessing frame. NRSur7dq4's dynamics
+conserve each spin magnitude, so the model rescales the spin networks' output to
+the input magnitude at every node before the spins condition `omega`. This
+removes the networks' small norm drift and leaves the direction unchanged.
+`model.with_spin_norm_projection(False)` returns the raw network output.
+
 The native grid is sparse: about 9 nodes per orbit, up to ~37 M apart.
 `h_coorb`, `quat` and `orbphase` are smooth and interpolate accurately from it;
 `h_inertial` oscillates at m times the orbital frequency and gets only ~4.5

@@ -444,8 +444,7 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
 
     # Rescale the predicted spin trajectories to the input spin magnitudes
     # (see _project_spin_norm). On by default; with_spin_norm_projection(False)
-    # gives the raw network output, which is what the model returned before
-    # this option existed.
+    # gives the raw network output, as returned by version 0.1.0.
     project_spin_norm: bool = eqx.field(static=True, default=True)
 
     # ── Constructor ───────────────────────────────────────────────────────

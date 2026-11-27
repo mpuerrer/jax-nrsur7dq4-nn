@@ -296,6 +296,13 @@ def forward_remap_t0_to_fref_gwsur_batch(
             t_a, g_a, t_b = t_b, g_b, t_b - g_b * (t_b - t_a) / (g_b - g_a)
         t_ref = t_b
         t_ref_arr[i] = t_ref
+        if not np.isfinite(t_ref) or t_ref < t_traj[0] or t_ref > t_traj[-1]:
+            # The rule's t_ref can fall just before the trajectory start for
+            # omega_ref barely above omega(t[0]); gwsurrogate rejects that.
+            in_range[i] = False
+            if progress and (i + 1) % print_step == 0:
+                print(f"    remap progress: {i + 1}/{n}", flush=True)
+            continue
 
         # LAL-frame (co-orbital) spins at t_ref: z = L(t_ref), x = separation.
         chiA_out[i], chiB_out[i], orbphase_at_tref_out[i] = coorb_at(t_ref)
