@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it using the metadata below."
 title: "jax-nrsur7dq4-nn: JAX neural-network surrogate for the NRSur7dq4 precessing BBH waveform model"
-version: "0.1.0"
+version: "0.2.0"
 license: MIT
 type: software
 repository-code: "https://github.com/mpuerrer/jax-nrsur7dq4-nn"

@@ -53,4 +53,4 @@ __all__ = [
     "find_input_spins_at_tref",
     "forward_remap_t0_to_fref_batch",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"
