@@ -24,6 +24,7 @@ import jax.numpy as jnp
 
 from jax_nrsur7dq4_nn.assembly import strain_from_mprime, strain_mprime_components
 from jax_nrsur7dq4_nn.harmonics import ylm_vector
+from jax_nrsur7dq4_nn.model import _project_spin_norm
 from jax_nrsur7dq4_nn.nn_forward import piece_mlp_forward, tcmlp_forward
 from jax_nrsur7dq4_nn.spline import interpolate_to_grid
 
@@ -58,6 +59,10 @@ def _call_per_piece(model, t_out, params, incl, phi_ref):
     chiB = piece_mlp_forward(pn, model.chiB.weights, model.chiB.biases,
                              model.chiB.output_mean, model.chiB.output_std,
                              model.chiB.n_channels, model.chiB.n_time)
+    if model.project_spin_norm:
+        p64 = jnp.asarray(params, dtype=jnp.float64)
+        chiA = _project_spin_norm(chiA, p64[1:4])
+        chiB = _project_spin_norm(chiB, p64[4:7])
     spin = jnp.concatenate([chiA, chiB], axis=0)
     omega = tcmlp_forward(
         pn, spin if model.omega.spin_conditioned else None,

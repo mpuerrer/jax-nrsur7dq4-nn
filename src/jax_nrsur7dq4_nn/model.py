@@ -12,6 +12,8 @@ Data flow
 1. Normalize params (7,) → float32 ∈ [-1, 1]
 2. chiA piece  → chiA_copr (3, T)   ─┐
    chiB piece  → chiB_copr (3, T)   ─┤→ spin_traj (6, T)
+   each rescaled to the input spin magnitude at every node (the dynamics
+   conserve |chi| exactly; see _project_spin_norm)
 3. omega TCMLP(params_norm, spin_traj) → omega (1, T) → (T,)
 4. quat  piece → quat  (4, T)
 5. Integrate omega → orbphase (T,) via precomputed phase matrix
@@ -107,6 +109,32 @@ def _group_pieces_by_arch(
             order.append(sig)
         buckets[sig].append(i)
     return [buckets[sig] for sig in order]
+
+
+def _safe_norm(x: Array, axis: int = 0) -> Array:
+    """Euclidean norm along ``axis`` with a finite (zero) gradient at ``x = 0``."""
+    sq = jnp.sum(x * x, axis=axis)
+    nonzero = sq > 0.0
+    return jnp.where(nonzero, jnp.sqrt(jnp.where(nonzero, sq, 1.0)), 0.0)
+
+
+def _project_spin_norm(
+    chi: Float[Array, "3 T"],
+    chi_in: Float[Array, "3"],
+) -> Float[Array, "3 T"]:
+    """Rescale a predicted spin trajectory to the input spin magnitude.
+
+    NRSur7dq4's dynamics conserve each spin magnitude exactly, and the input
+    spins are the spins at the first node, so ``|chi(t)| = |chi_in|`` at every
+    node. The spin networks reproduce that only approximately; projecting
+    their output back onto the sphere removes the norm error and leaves the
+    direction unchanged. A zero input spin gives an exactly zero trajectory.
+    Differentiable everywhere, with zero gradient where a norm vanishes.
+    """
+    target = _safe_norm(chi_in.astype(jnp.float64)).astype(chi.dtype)
+    n = _safe_norm(chi, axis=0)                                   # (T,)
+    scale = jnp.where(n > 0.0, target / jnp.where(n > 0.0, n, 1.0), 0.0)
+    return chi * scale
 
 
 def _value_at_tref(
@@ -414,6 +442,12 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
     mode_compute_dtype: Any = eqx.field(static=True, default=None)
     omega_compute_dtype: Any = eqx.field(static=True, default=None)
 
+    # Rescale the predicted spin trajectories to the input spin magnitudes
+    # (see _project_spin_norm). On by default; with_spin_norm_projection(False)
+    # gives the raw network output, which is what the model returned before
+    # this option existed.
+    project_spin_norm: bool = eqx.field(static=True, default=True)
+
     # ── Constructor ───────────────────────────────────────────────────────
 
     def __init__(self, h5path=None):
@@ -469,6 +503,7 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         # / with_omega_precision to opt into bf16 for those stages.
         self.mode_compute_dtype = None
         self.omega_compute_dtype = None
+        self.project_spin_norm = True
 
     # ── Stacked-bank helpers ───────────────────────────────────────────────
 
@@ -533,6 +568,47 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         """
         return self._replace_static(omega_compute_dtype=compute_dtype)
 
+    def with_spin_norm_projection(self, enabled: bool) -> "NRSur7dq4NNModelGeometric":
+        """Return a copy with spin-norm projection switched on or off.
+
+        On (the default), each predicted spin trajectory is rescaled at every
+        node to the magnitude of the input spin, which the dynamics conserve
+        exactly; this removes the networks' norm drift before the spins
+        condition omega. Off returns the raw network output.
+        """
+        return self._replace_static(project_spin_norm=bool(enabled))
+
+    def _spin_trajectories(
+        self, params64: Float[Array, "7"], params_norm: Float[Array, "7"],
+    ) -> tuple[Array, Array]:
+        """Co-precessing spin trajectories ``(chiA, chiB)``, each (3, T) float32.
+
+        Kept as separate per-piece GEMMs -- NOT weight-stacked -- on purpose:
+        chiA/chiB feed the omega TCMLP and the orbital-phase integral, and the
+        resulting phase enters the Wigner-D rotation as oscillatory factors
+        e^{-imφ} with φ reaching hundreds of radians. A float32 reduction-order
+        change (batched einsum vs h@Wᵀ) of only ~1e-6 in the spin trajectory
+        therefore amplifies to ~1e-2 in the assembled waveform. The mode pieces
+        are terminal outputs with no such amplification, so only those are
+        stacked.
+        """
+        chiA = piece_mlp_forward(
+            params_norm,
+            self.chiA.weights, self.chiA.biases,
+            self.chiA.output_mean, self.chiA.output_std,
+            self.chiA.n_channels, self.chiA.n_time,
+        )  # (3, T)
+        chiB = piece_mlp_forward(
+            params_norm,
+            self.chiB.weights, self.chiB.biases,
+            self.chiB.output_mean, self.chiB.output_std,
+            self.chiB.n_channels, self.chiB.n_time,
+        )  # (3, T)
+        if self.project_spin_norm:
+            chiA = _project_spin_norm(chiA, params64[1:4])
+            chiB = _project_spin_norm(chiB, params64[4:7])
+        return chiA, chiB
+
     # ── Dynamics (intermediate quantities) ────────────────────────────────
 
     def get_dynamics(
@@ -564,9 +640,11 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
         ``t_native``
             (T,) float64 — native time grid in units of M.
         ``chiA``
-            (3, T) float32 — spin trajectory of body A.
+            (3, T) float32 — co-precessing spin trajectory of body A, rescaled
+            to the input magnitude at every node unless
+            :meth:`with_spin_norm_projection` switched that off.
         ``chiB``
-            (3, T) float32 — spin trajectory of body B.
+            (3, T) float32 — spin trajectory of body B (likewise).
         ``omega``
             (T,) float32 — orbital angular frequency in units of 1/M.
         ``orbphase``
@@ -578,19 +656,8 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
             2.0 * (params64 - self.param_min) / (self.param_max - self.param_min) - 1.0
         ).astype(jnp.float32)
 
-        # 2. chiA and chiB
-        chiA_out = piece_mlp_forward(
-            params_norm,
-            self.chiA.weights, self.chiA.biases,
-            self.chiA.output_mean, self.chiA.output_std,
-            self.chiA.n_channels, self.chiA.n_time,
-        )
-        chiB_out = piece_mlp_forward(
-            params_norm,
-            self.chiB.weights, self.chiB.biases,
-            self.chiB.output_mean, self.chiB.output_std,
-            self.chiB.n_channels, self.chiB.n_time,
-        )
+        # 2. chiA and chiB (norm-projected unless switched off)
+        chiA_out, chiB_out = self._spin_trajectories(params64, params_norm)
         spin_traj = jnp.concatenate([chiA_out, chiB_out], axis=0)
 
         # 3. Omega (TCMLP, spin-conditioned)
@@ -648,27 +715,10 @@ class NRSur7dq4NNModelGeometric(eqx.Module):
             2.0 * (params64 - self.param_min) / (self.param_max - self.param_min) - 1.0
         ).astype(jnp.float32)
 
-        # 2. chiA and chiB (needed as spin_traj for omega).
-        #    Kept as separate per-piece GEMMs — NOT weight-stacked — on
-        #    purpose: chiA/chiB feed the omega TCMLP and the orbital-phase
-        #    integral, and the resulting phase enters the Wigner-D rotation as
-        #    oscillatory factors e^{-imφ} with φ reaching hundreds of radians.
-        #    A float32 reduction-order change (batched einsum vs h@Wᵀ) of only
-        #    ~1e-6 in the spin trajectory therefore amplifies to ~1e-2 in the
-        #    assembled waveform.  The mode pieces (step 6) are terminal outputs
-        #    with no such amplification, so only those are stacked.
-        chiA_out = piece_mlp_forward(
-            params_norm,
-            self.chiA.weights, self.chiA.biases,
-            self.chiA.output_mean, self.chiA.output_std,
-            self.chiA.n_channels, self.chiA.n_time,
-        )  # (3, T)
-        chiB_out = piece_mlp_forward(
-            params_norm,
-            self.chiB.weights, self.chiB.biases,
-            self.chiB.output_mean, self.chiB.output_std,
-            self.chiB.n_channels, self.chiB.n_time,
-        )  # (3, T)
+        # 2. chiA and chiB (needed as spin_traj for omega; norm-projected
+        #    unless switched off). See _spin_trajectories for why they are not
+        #    weight-stacked.
+        chiA_out, chiB_out = self._spin_trajectories(params64, params_norm)
         spin_traj = jnp.concatenate([chiA_out, chiB_out], axis=0)  # (6, T)
 
         # 3. Omega (TCMLP, spin-conditioned)
@@ -1108,6 +1158,15 @@ class NRSur7dq4NNModel(eqx.Module):
     def t_native(self) -> Array:
         """Native time grid in units of M (230 points, from the geometric model)."""
         return self._inner.t_native
+
+    def with_spin_norm_projection(self, enabled: bool) -> "NRSur7dq4NNModel":
+        """Return a copy whose geometric model has spin-norm projection on or off.
+
+        See :meth:`NRSur7dq4NNModelGeometric.with_spin_norm_projection`.
+        """
+        return eqx.tree_at(
+            lambda m: m._inner, self, self._inner.with_spin_norm_projection(enabled),
+        )
 
     # ── Delegated methods ──────────────────────────────────────────────────
 
