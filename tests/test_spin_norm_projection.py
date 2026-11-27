@@ -43,6 +43,12 @@ def _raw_spins(model, p):
     return out
 
 
+def _unit(x):
+    """Unit vectors along axis 0 of a (3, T) trajectory."""
+    x = np.asarray(x)
+    return x / np.linalg.norm(x, axis=0)
+
+
 @pytest.fixture(scope="module")
 def params():
     rng = np.random.default_rng(7)
@@ -71,8 +77,7 @@ def test_direction_unchanged_and_off_is_raw(model, params):
         for raw, on, o in ((raw_a, d_on["chiA"], d_off["chiA"]),
                            (raw_b, d_on["chiB"], d_off["chiB"])):
             np.testing.assert_array_equal(np.asarray(o), np.asarray(raw))
-            unit = lambda x: np.asarray(x) / np.linalg.norm(np.asarray(x), axis=0)
-            np.testing.assert_allclose(unit(on), unit(raw), atol=1e-6)
+            np.testing.assert_allclose(_unit(on), _unit(raw), atol=1e-6)
 
 
 def test_projection_changes_the_waveform(model, params):
