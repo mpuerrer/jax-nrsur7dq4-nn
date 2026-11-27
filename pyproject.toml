@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jax-nrsur7dq4-nn"
-version = "0.2.0"
+version = "0.2.1"
 description = "JAX neural-network surrogate for the NRSur7dq4 precessing BBH waveform model"
 readme = "README.md"
 license = { text = "MIT" }

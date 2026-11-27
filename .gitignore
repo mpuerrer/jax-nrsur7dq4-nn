@@ -17,6 +17,7 @@ build/
 !src/jax_nrsur7dq4_nn/data/*.npz
 # ...except the committed waveform regression baseline.
 !tests/golden/waveform_golden.npz
+!tests/golden/aligned_corner_nrsur7dq4.npz
 
 # IDE / OS
 .vscode/

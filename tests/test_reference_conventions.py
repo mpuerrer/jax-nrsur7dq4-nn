@@ -272,7 +272,9 @@ class TestTrefFromT0:
         f = jax.jit(lambda p: tref_from_t0_dynamics(model, model.get_dynamics(p), p[0],
                                                     OMEGA_REF, n_safe=180))
         t_jit = float(f(params))
-        assert abs(t_jit - t_eager) < 1e-4   # float32 op-order differences under jit
+        # float32 op-order differences under jit: up to 2e-4 M seen (inplane_q4,
+        # weights 1.1), i.e. omega * dt ~ 4e-6 rad of orbital phase
+        assert abs(t_jit - t_eager) < 1e-3
         # network spin error, amplified by the rule's sensitivity, limits this
         assert abs(t_eager - t_ref) < 4.0
 

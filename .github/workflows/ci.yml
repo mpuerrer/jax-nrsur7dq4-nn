@@ -51,7 +51,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.weights
-          key: weights-${{ runner.os }}-v1
+          key: weights-${{ runner.os }}-v1.1
       - name: Fetch model weights
         if: vars.WEIGHTS_URL != '' && matrix.python-version == '3.12'
         run: |
@@ -63,7 +63,7 @@ jobs:
           # truncated file cached under the key above would otherwise be reused
           # forever. On mismatch, delete it (so the post-job cache save does not
           # persist corruption) and fail the job.
-          echo "d6a2b5c41764c35660c1384401eb4121  $JAX_NRSUR7DQ4_NN_H5" | md5sum -c - \
+          echo "fb8add56d6036c5fcb335246e15883ed  $JAX_NRSUR7DQ4_NN_H5" | md5sum -c - \
             || { rm -f "$JAX_NRSUR7DQ4_NN_H5"; exit 1; }
 
       - name: Run tests
