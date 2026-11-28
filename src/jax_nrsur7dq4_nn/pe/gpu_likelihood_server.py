@@ -29,7 +29,7 @@ import traceback
 from dataclasses import dataclass
 from typing import Any
 
-from jax_nrsur7dq4_nn.pe.bilby_source import DEFAULT_START_TAPER_M
+from jax_nrsur7dq4_nn.pe import bilby_source as _bilby_source
 
 
 # Sentinel sent on the request queue to terminate the server.
@@ -81,7 +81,7 @@ def _server_loop(
     batch_window_s: float,
     max_batch: int,
     log_path: str | None,
-    start_taper_M: float = DEFAULT_START_TAPER_M,
+    start_taper_M: float | None = None,
 ):
     """Run inside the spawned GPU server process.
 
@@ -250,7 +250,7 @@ def start_gpu_server(
     max_batch: int = 64,
     log_path: str | None = None,
     mp_context: multiprocessing.context.BaseContext | None = None,
-    start_taper_M: float = DEFAULT_START_TAPER_M,
+    start_taper_M: float | None = None,
 ) -> multiprocessing.Process:
     """Spawn the GPU server process.
 
@@ -275,9 +275,11 @@ def start_gpu_server(
         Redirect server log to this file.  Defaults to stderr.
     mp_context : multiprocessing context, optional
         Defaults to ``"spawn"`` for a clean GPU process.
-    start_taper_M : float
+    start_taper_M : float, optional
         Start-taper length [M] of the waveform; must match the
-        ``start_taper_M`` waveform argument of the bilby source (default 300 M).
+        ``start_taper_M`` waveform argument of the bilby source. ``None``
+        (default) takes ``bilby_source.DEFAULT_START_TAPER_M`` in this process,
+        so the spawned server uses the same value as the sources here.
 
     Returns
     -------
@@ -292,6 +294,8 @@ def start_gpu_server(
 
     if mp_context is None:
         mp_context = multiprocessing.get_context("spawn")
+    if start_taper_M is None:
+        start_taper_M = _bilby_source.DEFAULT_START_TAPER_M
 
     bundles = _ifos_to_bundles(interferometers)
 

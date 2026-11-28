@@ -27,8 +27,8 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Float
 
+from jax_nrsur7dq4_nn.pe import bilby_source as _bilby_source
 from jax_nrsur7dq4_nn.pe.bilby_source import (
-    DEFAULT_START_TAPER_M,
     NRSUR7DQ4_T_START_M,
     _planck_rise,
     build_td_grid,
@@ -94,11 +94,14 @@ class JAXGravitationalWaveTransient:
         Sampling frequency [Hz].
     tukey_alpha : float
         Tukey window roll-off parameter.
-    start_taper_M : float
+    start_taper_M : float, optional
         Length [M] of the Planck taper switching the waveform on at -4300 M;
         must match the ``start_taper_M`` waveform argument of
-        :func:`~jax_nrsur7dq4_nn.pe.bilby_source.nrsur7dq4_nn_frequency_domain`
-        (both default to 300 M). ``0`` restores the hard switch-on of v0.2.1.
+        :func:`~jax_nrsur7dq4_nn.pe.bilby_source.nrsur7dq4_nn_frequency_domain`.
+        ``None`` (default) takes the sources' default at construction,
+        ``bilby_source.DEFAULT_START_TAPER_M`` (300 M unless changed with
+        :func:`~jax_nrsur7dq4_nn.pe.bilby_source.set_conditioning_defaults`).
+        ``0`` restores the hard switch-on of v0.2.1.
     """
 
     def __init__(
@@ -111,7 +114,7 @@ class JAXGravitationalWaveTransient:
         post_merger: float = 2.0,
         reference_frequency: float = 20.0,
         spin_remap_backend: str = "gwsurrogate",
-        start_taper_M: float = DEFAULT_START_TAPER_M,
+        start_taper_M: float | None = None,
     ):
         if spin_remap_backend not in ("gwsurrogate", "newton", "t0"):
             raise ValueError(
@@ -125,6 +128,8 @@ class JAXGravitationalWaveTransient:
         self.post_merger = float(post_merger)
         self.reference_frequency = float(reference_frequency)
         self.spin_remap_backend = spin_remap_backend
+        if start_taper_M is None:
+            start_taper_M = _bilby_source.DEFAULT_START_TAPER_M
         self.start_taper_M = float(start_taper_M)
         self._anchor_frame_at_tref = spin_remap_backend != "t0"
 
@@ -194,7 +199,7 @@ class JAXGravitationalWaveTransient:
         post_merger: float = 2.0,
         reference_frequency: float = 20.0,
         spin_remap_backend: str = "gwsurrogate",
-        start_taper_M: float = DEFAULT_START_TAPER_M,
+        start_taper_M: float | None = None,
     ):
         """Construct from a bilby ``InterferometerList``.
 

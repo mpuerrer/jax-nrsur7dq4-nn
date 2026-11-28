@@ -29,6 +29,7 @@ from jax_nrsur7dq4_nn.pe.bilby_source import (  # noqa: E402 (after importorskip
     lal_nrsur7dq4_td_frequency_domain,
     nrsur7dq4_nn_frequency_domain,
     planck_start_taper,
+    set_conditioning_defaults,
 )
 
 BILBY_KEYS = ("mass_1", "mass_2", "luminosity_distance", "a_1", "tilt_1", "phi_12",
@@ -116,16 +117,91 @@ class TestExactPlacement:
             scale = np.max(np.abs(linear[k]))
             assert np.max(np.abs(exact[k] - linear[k])) / scale < 1e-11
 
-    def test_rejects_other_sampling(self):
+    def test_exact_rejects_other_sampling(self):
         N, dt, t_start, _ = build_td_grid(self.DURATION, 2048.0)
         t_raw = t_start + 10.3 * dt + np.arange(100) * dt / 2
         f = np.fft.rfftfreq(N, dt)
         with pytest.raises(ValueError, match="uniformly at the analysis rate"):
             _condition_td_to_fd_numpy(t_raw, np.ones(100), np.ones(100), f,
-                                      self.DURATION, 2048.0)
+                                      self.DURATION, 2048.0, placement="exact")
         with pytest.raises(ValueError, match="Unknown placement"):
             _condition_td_to_fd_numpy(t_raw, np.ones(100), np.ones(100), f,
                                       self.DURATION, 2048.0, placement="cubic")
+
+    def test_auto_placement(self):
+        # The default: exact at the analysis rate, linear (as v0.2.1) otherwise,
+        # so input that v0.2.1 accepted never fails.
+        fs = 2048.0
+        N, dt, t_start, _ = build_td_grid(self.DURATION, fs)
+        f = np.fft.rfftfreq(N, dt)
+        for step in (dt, dt / 2):
+            t_raw = t_start + (100.3 + np.arange(int(2 * N / 3))) * step
+            h = _chirp(t_raw)
+            auto = _condition_td_to_fd_numpy(t_raw, h, h, f, self.DURATION, fs)["plus"]
+            want = "exact" if step == dt else "linear"
+            ref = _condition_td_to_fd_numpy(t_raw, h, h, f, self.DURATION, fs,
+                                            placement=want)["plus"]
+            np.testing.assert_array_equal(auto, ref)
+
+
+# ── Process-wide conditioning defaults ───────────────────────────────────
+
+
+class TestConditioningDefaults:
+    @pytest.fixture(autouse=True)
+    def _restore_defaults(self):
+        from jax_nrsur7dq4_nn.pe import bilby_source
+
+        saved = (bilby_source.DEFAULT_START_TAPER_M, bilby_source.DEFAULT_TD_PLACEMENT)
+        yield
+        set_conditioning_defaults(start_taper_M=saved[0], td_placement=saved[1])
+
+    def test_set_and_restore(self):
+        from jax_nrsur7dq4_nn.pe import bilby_source
+
+        prev = set_conditioning_defaults(start_taper_M=0, td_placement="linear")
+        assert prev == dict(start_taper_M=DEFAULT_START_TAPER_M, td_placement="auto")
+        assert bilby_source.DEFAULT_START_TAPER_M == 0.0
+        assert bilby_source.DEFAULT_TD_PLACEMENT == "linear"
+        np.testing.assert_array_equal(planck_start_taper([-4300.0, -4299.0]), [1.0, 1.0])
+        set_conditioning_defaults(**prev)
+        assert bilby_source.DEFAULT_START_TAPER_M == DEFAULT_START_TAPER_M
+        assert bilby_source.DEFAULT_TD_PLACEMENT == "auto"
+
+    def test_rejects_bad_values(self):
+        with pytest.raises(ValueError, match="td_placement"):
+            set_conditioning_defaults(td_placement="cubic")
+        with pytest.raises(ValueError, match="start_taper_M"):
+            set_conditioning_defaults(start_taper_M=-1.0)
+
+    def test_sources_and_likelihood_follow_defaults(self, geo_model):
+        from jax_nrsur7dq4_nn.pe.bilby_likelihood import JAXGravitationalWaveTransient
+
+        D, fs = 8.0, 2048.0
+        f = np.fft.rfftfreq(int(D * fs), 1.0 / fs)
+        par = dict(mass_1=50.0, mass_2=25.0, luminosity_distance=800.0, a_1=0.6, tilt_1=1.2,
+                   phi_12=2.0, a_2=0.4, tilt_2=0.7, phi_jl=1.0, theta_jn=1.1, phase=1.3)
+        kw = dict(geometric_model=geo_model, duration=D, sampling_frequency=fs,
+                  spin_remap_backend="t0")
+
+        def nn(**extra):
+            return nrsur7dq4_nn_frequency_domain(f, **par, **kw, **extra)["plus"]
+
+        tapered, hard = nn(start_taper_M=300.0), nn(start_taper_M=0.0)
+        np.testing.assert_array_equal(nn(), tapered)
+        set_conditioning_defaults(start_taper_M=0.0)
+        np.testing.assert_array_equal(nn(), hard)        # read at call time
+        np.testing.assert_array_equal(nn(start_taper_M=300.0), tapered)  # explicit wins
+
+        ifo = dict(d_f=np.zeros(3, complex), psd=np.ones(3), freqs=np.array([20.0, 30.0, 40.0]),
+                   detector_tensor=np.eye(3), vertex=np.zeros(3), start_time=0.0)
+        like = JAXGravitationalWaveTransient(geo_model, {"H1": ifo}, D, fs,
+                                             spin_remap_backend="t0")
+        assert like.start_taper_M == 0.0                  # read at construction
+        set_conditioning_defaults(start_taper_M=DEFAULT_START_TAPER_M)
+        assert like.start_taper_M == 0.0
+        assert JAXGravitationalWaveTransient(geo_model, {"H1": ifo}, D, fs,
+                                             spin_remap_backend="t0").start_taper_M == 300.0
 
 
 # ── Batched JAX likelihood: same taper as the bilby source ───────────────

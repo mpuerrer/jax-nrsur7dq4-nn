@@ -275,8 +275,9 @@ def make_gpu_likelihood_pool(
         ``bilby.run_sampler``. One Pipe pair is created per worker slot
         (plus one for the main-process timing call).
     start_taper_M : float, optional
-        Start-taper length [M] of the waveform; ``None`` uses the package
-        default (300 M), the same as the bilby source's default.
+        Start-taper length [M] of the waveform; ``None`` uses the bilby
+        sources' default, ``bilby_source.DEFAULT_START_TAPER_M`` (300 M unless
+        changed with ``set_conditioning_defaults``).
 
     Returns
     -------
@@ -295,11 +296,11 @@ def make_gpu_likelihood_pool(
 
     from jax_nrsur7dq4_nn.pe.bilby_likelihood import JAXGravitationalWaveTransient
     from jax_nrsur7dq4_nn.model import NRSur7dq4NNModelGeometric
-    from jax_nrsur7dq4_nn.pe.bilby_source import DEFAULT_START_TAPER_M
+    from jax_nrsur7dq4_nn.pe import bilby_source
     from jax_nrsur7dq4_nn.pe.gpu_likelihood_server import start_gpu_server
 
     if start_taper_M is None:
-        start_taper_M = DEFAULT_START_TAPER_M
+        start_taper_M = bilby_source.DEFAULT_START_TAPER_M
 
     # Build the likelihood locally to get noise_log_l for the proxy.
     geo = NRSur7dq4NNModelGeometric()

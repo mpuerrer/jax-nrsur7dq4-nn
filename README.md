@@ -195,8 +195,8 @@ and FFT it. They share two details that matter at the 1e-5 mismatch level:
   comparison; `start_taper_M=0` restores the hard switch-on of v0.2.1.
 - **Exact placement of LAL's samples.** LAL's series starts at its own epoch,
   −4300 M, a fraction of a sample off the analysis grid. The LAL source puts the
-  samples on the nearest grid indices and applies the sub-sample delay as a
-  phase after the FFT, which is exact for a band-limited signal. v0.2.1
+  samples on the grid indices at or below them and applies the sub-sample delay
+  as a phase after the FFT, which is exact for a band-limited signal. v0.2.1
   interpolated linearly, an error of order (2π f Δt)², a few per cent near
   merger at 2048 Hz (`td_placement="linear"` restores it).
 
@@ -208,6 +208,13 @@ on the taper length, sampling rate or maximum frequency.
 ~0.5 nat at GW150914-like settings), so do not compare absolute ln L or ln Z
 between versions. Relative comparisons made within one version, such as NN vs
 LAL, use the same conditioning on both sides and are not shifted by it.
+
+Both settings are also process-wide defaults, used wherever no explicit
+argument is given: `set_conditioning_defaults(start_taper_M=0,
+td_placement="linear")` from `jax_nrsur7dq4_nn.pe` reproduces v0.2.1's
+conditioning without changing any call site. Code that patched the v0.2.1
+adapters to add a start taper or exact placement should set these defaults
+instead; patching on top of this version would taper twice.
 
 ## Parameter space
 

@@ -265,6 +265,51 @@ NRSUR7DQ4_T_START_M = -4300.0
 #: below which NRSur7dq4 itself starts above 20 Hz (~55-63 Msun).
 DEFAULT_START_TAPER_M = 300.0
 
+#: Default placement of LAL's samples on the analysis grid; see
+#: :func:`_condition_td_to_fd_numpy`. ``"auto"`` is exact placement whenever
+#: the input is sampled at the analysis rate, as LAL's is.
+DEFAULT_TD_PLACEMENT = "auto"
+
+_PLACEMENTS = ("auto", "exact", "linear")
+
+
+def set_conditioning_defaults(start_taper_M=None, td_placement=None) -> dict:
+    """Set the process-wide conditioning defaults of the bilby sources.
+
+    :func:`nrsur7dq4_nn_frequency_domain`, :func:`lal_nrsur7dq4_td_frequency_domain`
+    and :class:`~jax_nrsur7dq4_nn.pe.bilby_likelihood.JAXGravitationalWaveTransient`
+    (and so the GPU likelihood server) use :data:`DEFAULT_START_TAPER_M` and
+    :data:`DEFAULT_TD_PLACEMENT` whenever ``start_taper_M`` / ``td_placement`` are
+    not given; the sources read them at call time, the likelihood at construction.
+    An explicit waveform or constructor argument always wins. For example,
+    ``set_conditioning_defaults(start_taper_M=0, td_placement="linear")``
+    reproduces the conditioning of v0.2.1.
+
+    Parameters
+    ----------
+    start_taper_M : float, optional
+        New default start-taper length [M]; ``None`` leaves it unchanged.
+    td_placement : {"auto", "exact", "linear"}, optional
+        New default placement of LAL's samples; ``None`` leaves it unchanged.
+
+    Returns
+    -------
+    dict
+        The previous defaults, as keyword arguments to restore them with.
+    """
+    global DEFAULT_START_TAPER_M, DEFAULT_TD_PLACEMENT
+    previous = dict(start_taper_M=DEFAULT_START_TAPER_M, td_placement=DEFAULT_TD_PLACEMENT)
+    if td_placement is not None:
+        if td_placement not in _PLACEMENTS:
+            raise ValueError(f"Unknown td_placement={td_placement!r}; choose one of {_PLACEMENTS}.")
+        DEFAULT_TD_PLACEMENT = td_placement
+    if start_taper_M is not None:
+        start_taper_M = float(start_taper_M)
+        if not start_taper_M >= 0.0:
+            raise ValueError(f"start_taper_M must be >= 0, got {start_taper_M}")
+        DEFAULT_START_TAPER_M = start_taper_M
+    return previous
+
 
 def _planck_rise(x, xp=np):
     """Planck taper rising from 0 (``x <= 0``) to 1 (``x >= 1``), C-infinity in between.
@@ -279,7 +324,7 @@ def _planck_rise(x, xp=np):
 
 def planck_start_taper(
     t_M,
-    start_taper_M: float = DEFAULT_START_TAPER_M,
+    start_taper_M: float | None = None,
     t_start_M: float = NRSUR7DQ4_T_START_M,
 ) -> np.ndarray:
     """Start-of-waveform window used by the bilby/JAX adapters.
@@ -288,9 +333,10 @@ def planck_start_taper(
     ----------
     t_M : array_like
         Times in units of the total mass, ``t = 0`` at NRSur7dq4's peak.
-    start_taper_M : float
-        Taper length [M]. ``0`` gives a hard switch-on at ``t_start_M`` (the
-        behaviour of v0.2.1 and earlier).
+    start_taper_M : float, optional
+        Taper length [M]; ``None`` takes :data:`DEFAULT_START_TAPER_M`. ``0``
+        gives a hard switch-on at ``t_start_M`` (the behaviour of v0.2.1 and
+        earlier).
     t_start_M : float
         Start of the waveform [M].
 
@@ -301,6 +347,8 @@ def planck_start_taper(
         ``[t_start_M, t_start_M + start_taper_M]``, 1 afterwards.
     """
     t_M = np.asarray(t_M, dtype=np.float64)
+    if start_taper_M is None:
+        start_taper_M = DEFAULT_START_TAPER_M
     if start_taper_M <= 0.0:
         return (t_M >= t_start_M).astype(np.float64)
     return _planck_rise((t_M - t_start_M) / start_taper_M)
@@ -404,7 +452,7 @@ def nrsur7dq4_nn_frequency_domain(
         ``start_taper_M`` : float
             Length [M] of the Planck taper that switches the waveform on at
             its first node, -4300 M. Default :data:`DEFAULT_START_TAPER_M`
-            (300 M); the LAL adapter :func:`lal_nrsur7dq4_td_frequency_domain`
+            (300 M; see :func:`set_conditioning_defaults`); the LAL adapter :func:`lal_nrsur7dq4_td_frequency_domain`
             and :class:`~jax_nrsur7dq4_nn.pe.bilby_likelihood.JAXGravitationalWaveTransient`
             apply the same taper. ``0`` restores the hard switch-on of
             v0.2.1 and earlier.
@@ -609,7 +657,7 @@ def _condition_td_to_fd_numpy(
     sampling_frequency: float,
     tukey_alpha: float = 0.1,
     post_merger: float = 2.0,
-    placement: str = "exact",
+    placement: str = "auto",
 ) -> dict:
     """Numpy mirror of the Tukey/FFT/epoch conditioning used by the JAX path.
 
@@ -626,13 +674,16 @@ def _condition_td_to_fd_numpy(
 
     Placement. The input samples generally sit a fraction ``eps`` of a sample
     off the analysis grid (LAL's epoch is ``-4300 M``, not a grid time).
-    ``placement="exact"`` (default) puts them on the nearest grid indices
-    and applies the remaining delay ``eps * dt`` (``|eps| <= 1/2``) as
+    ``placement="exact"`` puts them on the grid indices at or below them and
+    applies the remaining delay ``eps * dt`` (``0 <= eps < 1``) as
     ``exp(-2πi f eps dt)`` after the FFT, which is exact for a band-limited
     signal; it requires the input to be uniformly sampled at the analysis
-    rate. ``placement="linear"`` linearly interpolates onto the grid (the
-    behaviour of v0.2.1 and earlier), which leaves a relative error of
-    ``(2π f dt)² eps (1 - eps) / 2`` — a few per cent near merger at 2048 Hz.
+    rate and raises otherwise. ``placement="linear"`` linearly interpolates
+    onto the grid (the behaviour of v0.2.1 and earlier), which leaves a
+    relative error of ``(2π f dt)² eps (1 - eps) / 2`` — a few per cent near
+    merger at 2048 Hz. ``placement="auto"`` (default) is ``"exact"`` when the
+    input is sampled at the analysis rate and ``"linear"`` otherwise, so any
+    input accepted by v0.2.1 is still accepted.
 
     Parameters
     ----------
@@ -648,7 +699,7 @@ def _condition_td_to_fd_numpy(
     tukey_alpha : float
     post_merger : float
         Post-peak buffer [s]. Default 2.0 s; same as the NN path's default.
-    placement : {"exact", "linear"}
+    placement : {"auto", "exact", "linear"}
         How the input samples are moved onto the analysis grid (see above).
 
     Returns
@@ -662,20 +713,31 @@ def _condition_td_to_fd_numpy(
     hc_raw = np.asarray(hc_raw, dtype=np.float64)
     freqs_fft = np.fft.rfftfreq(N, d=dt)
 
+    n_raw = len(t_raw)
+    on_analysis_rate = (
+        n_raw >= 2
+        and abs((t_raw[-1] - t_raw[0]) / ((n_raw - 1) * dt) - 1.0) <= 1e-9
+        and np.max(np.abs(np.diff(t_raw) / dt - 1.0)) <= 1e-6
+    )
+    if placement == "auto":
+        placement = "exact" if on_analysis_rate else "linear"
+
     if placement == "linear":
         hp_t = np.interp(t_phys, t_raw, hp_raw, left=0.0, right=0.0)
         hc_t = np.interp(t_phys, t_raw, hc_raw, left=0.0, right=0.0)
         delay = 0.0
     elif placement == "exact":
-        n_raw = len(t_raw)
-        if n_raw < 2 or abs((t_raw[-1] - t_raw[0]) / ((n_raw - 1) * dt) - 1.0) > 1e-9:
+        if not on_analysis_rate:
             raise ValueError(
                 "placement='exact' needs the input sampled uniformly at the analysis "
                 f"rate (dt = {dt:g} s); resample it first or use placement='linear'."
             )
+        # Grid index at or below each sample (as the v0.2.1-era referee-check
+        # conditioning did, so untapered results agree); the 1e-9 keeps an
+        # on-grid series on its own indices despite rounding in t_raw.
         s = (t_raw[0] - t_start) / dt
-        m = int(np.round(s))
-        delay = (s - m) * dt     # raw sample k sits at t_phys[m + k] + delay, |delay| <= dt/2
+        m = int(np.floor(s + 1e-9))
+        delay = (s - m) * dt     # raw sample k sits at t_phys[m + k] + delay, 0 <= delay < dt
         k0, k1 = max(0, -m), min(n_raw, N - m)
 
         def _place(h):
@@ -686,7 +748,7 @@ def _condition_td_to_fd_numpy(
 
         hp_t, hc_t = _place(hp_raw), _place(hc_raw)
     else:
-        raise ValueError(f"Unknown placement={placement!r}. Choose 'exact' or 'linear'.")
+        raise ValueError(f"Unknown placement={placement!r}; choose one of {_PLACEMENTS}.")
 
     w = _tukey_window(N, tukey_alpha)
     hp_t = hp_t * w
@@ -730,8 +792,8 @@ def lal_nrsur7dq4_td_frequency_domain(
     adapter's convention), and feeds it through the same start taper and
     Tukey-window + FFT + epoch-correction conditioning used by the NN adapter
     (:func:`planck_start_taper`, :func:`_condition_td_to_fd_numpy`). LAL's
-    samples are placed on the analysis grid exactly: on the nearest grid
-    indices, with the remaining sub-sample delay applied in the frequency
+    samples are placed on the analysis grid exactly: on the grid indices at or
+    below them, with the remaining sub-sample delay applied in the frequency
     domain.
 
     Use this to compare NN-vs-NRSur posteriors with conditioning held fixed:
@@ -774,13 +836,15 @@ def lal_nrsur7dq4_td_frequency_domain(
             values raise a ``RuntimeError`` from LAL.
         ``start_taper_M`` : float
             Length [M] of the Planck taper switching the waveform on at
-            -4300 M; same default (300 M) and meaning as in
-            :func:`nrsur7dq4_nn_frequency_domain`. Keep the two equal in
+            -4300 M; same default (:data:`DEFAULT_START_TAPER_M`, 300 M) and
+            meaning as in :func:`nrsur7dq4_nn_frequency_domain`. Keep the two equal in
             NN-vs-LAL comparisons. Intended for ``lal_f_min = 0``, where
             LAL's series starts at -4300 M.
-        ``td_placement`` : ``"exact"`` (default) or ``"linear"``
-            How LAL's samples are moved onto the analysis grid; ``"linear"``
-            reproduces v0.2.1 (see :func:`_condition_td_to_fd_numpy`).
+        ``td_placement`` : ``"auto"``, ``"exact"`` or ``"linear"``
+            How LAL's samples are moved onto the analysis grid (default
+            :data:`DEFAULT_TD_PLACEMENT`, ``"auto"``, which is exact for LAL's
+            series); ``"linear"`` reproduces v0.2.1 (see
+            :func:`_condition_td_to_fd_numpy`).
 
     Returns
     -------
@@ -797,7 +861,7 @@ def lal_nrsur7dq4_td_frequency_domain(
     f_ref = float(kwargs.get("reference_frequency", 20.0))
     lal_f_min = float(kwargs.get("lal_f_min", 0.0))
     start_taper_M = float(kwargs.get("start_taper_M", DEFAULT_START_TAPER_M))
-    td_placement = kwargs.get("td_placement", "exact")
+    td_placement = kwargs.get("td_placement", DEFAULT_TD_PLACEMENT)
 
     # ── 1. Convert bilby spin parameters → Cartesian + inclination ───────
     iota, s1x, s1y, s1z, s2x, s2y, s2z = bilby_to_lalsimulation_spins(

@@ -20,10 +20,21 @@
   recorded in the result). New helpers: `planck_start_taper`,
   `DEFAULT_START_TAPER_M`.
 - **Exact placement of LAL's samples.** `lal_nrsur7dq4_td_frequency_domain` puts
-  LAL's samples on the nearest analysis-grid indices and applies the remaining
-  sub-sample delay as `exp(-2πi f ε Δt)` after the FFT, instead of interpolating
-  linearly onto the grid, which left a relative error ~(2π f Δt)² ε(1 − ε)/2.
-  The waveform argument `td_placement="linear"` restores the old behaviour.
+  LAL's samples on the analysis-grid indices at or below them and applies the
+  remaining sub-sample delay as `exp(-2πi f ε Δt)` after the FFT, instead of
+  interpolating linearly onto the grid, which left a relative error
+  ~(2π f Δt)² ε(1 − ε)/2. The waveform argument `td_placement="linear"` restores
+  the old behaviour. `_condition_td_to_fd_numpy` defaults to `placement="auto"`:
+  exact for input sampled at the analysis rate (as LAL's is), linear otherwise,
+  so every input v0.2.1 accepted is still accepted.
+- **Process-wide defaults.** `set_conditioning_defaults(start_taper_M=...,
+  td_placement=...)` sets the defaults that both sources read at call time and
+  `JAXGravitationalWaveTransient`, `make_gpu_likelihood_pool` and
+  `start_gpu_server` read at construction, whenever no explicit argument is
+  given. `set_conditioning_defaults(start_taper_M=0, td_placement="linear")`
+  reproduces v0.2.1 without changing call sites. Code that monkeypatched the
+  v0.2.1 adapters to add a start taper or exact placement should set these
+  defaults instead: patching on top of this version would taper twice.
 - **Effect.** The NN-vs-LAL NRSur7dq4 network mismatch (optimised over time and
   phase, over the paper's prior) drops from a median 5.7e-6 to ~2e-6 and no
   longer depends on the taper length (300/600 M), sampling rate (2048/4096 Hz)
