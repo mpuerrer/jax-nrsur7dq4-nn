@@ -2,8 +2,8 @@
 
 Reproduces bilby's ``GravitationalWaveTransient`` (unmarginalized) exactly,
 using the same TD→FD conditioning as :mod:`~jax_nrsur7dq4_nn.pe.bilby_source`.
-Since both paths share the same Tukey-window + rfft + phase-correction
-pipeline, the log-likelihoods agree by construction.
+Since both paths share the same start-taper + Tukey-window + rfft +
+phase-correction pipeline, the log-likelihoods agree by construction.
 
 Typical workflow::
 
@@ -27,7 +27,12 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Float
 
-from jax_nrsur7dq4_nn.pe.bilby_source import build_td_grid
+from jax_nrsur7dq4_nn.pe import bilby_source as _bilby_source
+from jax_nrsur7dq4_nn.pe.bilby_source import (
+    NRSUR7DQ4_T_START_M,
+    _planck_rise,
+    build_td_grid,
+)
 from jax_nrsur7dq4_nn.pe.detector_response import (
     antenna_response_plus_cross,
     time_delay_from_geocenter,
@@ -52,6 +57,22 @@ def _tukey_window(N: int, alpha: float) -> np.ndarray:
     )
 
 
+def _start_mask(t_M, t_native_min: float, t_native_max: float, start_taper_M: float):
+    """Validity mask on the native grid, times the Planck start taper.
+
+    Identical to the mask built in
+    :func:`~jax_nrsur7dq4_nn.pe.bilby_source.nrsur7dq4_nn_frequency_domain`:
+    0 outside ``[t_native_min, t_native_max]``, a Planck rise over
+    ``[-4300 M, -4300 M + start_taper_M]``, 1 afterwards. ``start_taper_M`` is
+    a Python float, so ``0`` (hard switch-on) is resolved at trace time.
+    """
+    valid = ((t_M >= t_native_min) & (t_M <= t_native_max)).astype(jnp.float64)
+    if start_taper_M <= 0.0:
+        return valid
+    t_M_eval = jnp.clip(t_M, t_native_min, t_native_max)
+    return valid * _planck_rise((t_M_eval - NRSUR7DQ4_T_START_M) / start_taper_M, jnp)
+
+
 class JAXGravitationalWaveTransient:
     """JAX batched likelihood reproducing bilby's unmarginalized log-likelihood.
 
@@ -73,6 +94,14 @@ class JAXGravitationalWaveTransient:
         Sampling frequency [Hz].
     tukey_alpha : float
         Tukey window roll-off parameter.
+    start_taper_M : float, optional
+        Length [M] of the Planck taper switching the waveform on at -4300 M;
+        must match the ``start_taper_M`` waveform argument of
+        :func:`~jax_nrsur7dq4_nn.pe.bilby_source.nrsur7dq4_nn_frequency_domain`.
+        ``None`` (default) takes the sources' default at construction,
+        ``bilby_source.DEFAULT_START_TAPER_M`` (300 M unless changed with
+        :func:`~jax_nrsur7dq4_nn.pe.bilby_source.set_conditioning_defaults`).
+        ``0`` restores the hard switch-on of v0.2.1.
     """
 
     def __init__(
@@ -85,6 +114,7 @@ class JAXGravitationalWaveTransient:
         post_merger: float = 2.0,
         reference_frequency: float = 20.0,
         spin_remap_backend: str = "gwsurrogate",
+        start_taper_M: float | None = None,
     ):
         if spin_remap_backend not in ("gwsurrogate", "newton", "t0"):
             raise ValueError(
@@ -98,6 +128,9 @@ class JAXGravitationalWaveTransient:
         self.post_merger = float(post_merger)
         self.reference_frequency = float(reference_frequency)
         self.spin_remap_backend = spin_remap_backend
+        if start_taper_M is None:
+            start_taper_M = _bilby_source.DEFAULT_START_TAPER_M
+        self.start_taper_M = float(start_taper_M)
         self._anchor_frame_at_tref = spin_remap_backend != "t0"
 
         # Shared grid: surrogate peak (t_M=0) lands at t=0 with `post_merger`
@@ -166,6 +199,7 @@ class JAXGravitationalWaveTransient:
         post_merger: float = 2.0,
         reference_frequency: float = 20.0,
         spin_remap_backend: str = "gwsurrogate",
+        start_taper_M: float | None = None,
     ):
         """Construct from a bilby ``InterferometerList``.
 
@@ -181,6 +215,8 @@ class JAXGravitationalWaveTransient:
             If None, a fresh model is instantiated.
         tukey_alpha : float
             Tukey window roll-off.
+        start_taper_M : float
+            Start-taper length [M]; see the class docstring.
         """
         if geometric_model is None:
             geometric_model = NRSur7dq4NNModelGeometric()
@@ -206,6 +242,7 @@ class JAXGravitationalWaveTransient:
             post_merger=post_merger,
             reference_frequency=reference_frequency,
             spin_remap_backend=spin_remap_backend,
+            start_taper_M=start_taper_M,
         )
 
     def _generate_fd_waveform(
@@ -228,7 +265,9 @@ class JAXGravitationalWaveTransient:
         M_total_sec = M_total * _MTSUN_SI
 
         t_M = self._t_phys / M_total_sec
-        valid_mask = (t_M >= self._t_native_min) & (t_M <= self._t_native_max)
+        valid_mask = _start_mask(
+            t_M, self._t_native_min, self._t_native_max, self.start_taper_M,
+        )
         t_M_eval = jnp.clip(t_M, self._t_native_min, self._t_native_max)
 
         if self._anchor_frame_at_tref:
@@ -390,6 +429,7 @@ class JAXGravitationalWaveTransient:
         dt_val = self._dt
         t_native_min = self._t_native_min
         t_native_max = self._t_native_max
+        start_taper_M = self.start_taper_M
         reference_frequency = self.reference_frequency
         anchor_frame_at_tref = self._anchor_frame_at_tref
         # Fixed, conservative inspiral cutoff for JIT-compatible omega→t_ref
@@ -417,7 +457,7 @@ class JAXGravitationalWaveTransient:
             M_total_sec = M_total * _MTSUN_SI
 
             t_M = t_phys / M_total_sec
-            valid_mask = (t_M >= t_native_min) & (t_M <= t_native_max)
+            valid_mask = _start_mask(t_M, t_native_min, t_native_max, start_taper_M)
             t_M_eval = jnp.clip(t_M, t_native_min, t_native_max)
 
             if anchor_frame_at_tref:

@@ -178,6 +178,44 @@ Do not resample it that way. To resample inertial modes, interpolate `h_coorb`,
 (`jax_nrsur7dq4_nn.assembly.rotate_modes`), as gwsurrogate does. The model's
 own strain output interpolates only smooth quantities.
 
+## Parameter estimation: time- to frequency-domain conditioning
+
+The bilby sources of `jax_nrsur7dq4_nn.pe` (`nrsur7dq4_nn_frequency_domain`, and
+`lal_nrsur7dq4_td_frequency_domain` for LAL's NRSur7dq4) and the JAX likelihood
+(`JAXGravitationalWaveTransient`, which also runs behind the GPU likelihood
+server) evaluate the waveform on the analysis time grid, apply a Tukey window
+and FFT it. They share two details that matter at the 1e-5 mismatch level:
+
+- **Start taper.** NRSur7dq4 begins at t = −4300 M with about a quarter of its
+  peak amplitude. All paths switch the waveform on with the same Planck taper
+  over its first `start_taper_M` (a waveform argument and a likelihood
+  argument; default 300 M). Its end lies below 20 Hz in the (2,2) mode for
+  M ≥ 65 M⊙ at any spin and from ~57 M⊙ for typical spins, close to where
+  NRSur7dq4 itself starts at 20 Hz. Keep it equal on both sides of an NN-vs-LAL
+  comparison; `start_taper_M=0` restores the hard switch-on of v0.2.1.
+- **Exact placement of LAL's samples.** LAL's series starts at its own epoch,
+  −4300 M, a fraction of a sample off the analysis grid. The LAL source puts the
+  samples on the grid indices at or below them and applies the sub-sample delay
+  as a phase after the FFT, which is exact for a band-limited signal. v0.2.1
+  interpolated linearly, an error of order (2π f Δt)², a few per cent near
+  merger at 2048 Hz (`td_placement="linear"` restores it).
+
+With both, the NN-vs-LAL network mismatch (optimised over time and phase, for
+M ∈ [60, 120] M⊙, q ∈ [1, 4], |χ| ≤ 0.8) is a median ~2e-6, down from 5.7e-6, and
+no longer depends on the taper length, sampling rate or maximum frequency.
+
+**Absolute log-likelihoods and evidences differ from v0.2.1** (by up to
+~0.5 nat at GW150914-like settings), so do not compare absolute ln L or ln Z
+between versions. Relative comparisons made within one version, such as NN vs
+LAL, use the same conditioning on both sides and are not shifted by it.
+
+Both settings are also process-wide defaults, used wherever no explicit
+argument is given: `set_conditioning_defaults(start_taper_M=0,
+td_placement="linear")` from `jax_nrsur7dq4_nn.pe` reproduces v0.2.1's
+conditioning without changing any call site. Code that patched the v0.2.1
+adapters to add a start taper or exact placement should set these defaults
+instead; patching on top of this version would taper twice.
+
 ## Parameter space
 
 | Parameter | Range |
@@ -249,7 +287,9 @@ skip when it is absent rather than fail:
   and most of `test_tref_phase`.
 - **+ gwsurrogate:** `test_comparison` (accuracy vs. gwsurrogate) and the
   gwsurrogate-agreement cases in `test_tref_phase`.
-- **+ bilby:** `test_bilby_likelihood`.
+- **+ bilby:** `test_bilby_likelihood`, and `test_pe_conditioning` (its
+  NN-vs-LAL cases also need gwsurrogate and LAL's NRSur7dq4 data on
+  `LAL_DATA_PATH`).
 
 **Lint.** [ruff](https://docs.astral.sh/ruff/) is configured in
 `pyproject.toml` (line length 100):

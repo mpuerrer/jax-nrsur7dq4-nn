@@ -102,6 +102,7 @@ duration: 4.0              # seconds
 sampling_frequency: 4096.0 # Hz
 minimum_frequency: 20.0    # Hz
 reference_frequency: 20.0  # Hz
+start_taper_M: 300.0       # Planck switch-on over the waveform's first 300 M (nn and lal-td)
 psd_gap: 8.0               # seconds between end of analysis segment and start of PSD segment
 
 injection_parameters:
@@ -186,6 +187,7 @@ duration: 8.0              # seconds
 sampling_frequency: 1024.0 # Hz
 minimum_frequency: 11.0    # Hz
 reference_frequency: 11.0  # Hz
+start_taper_M: 300.0       # Planck switch-on over the waveform's first 300 M (nn and lal-td)
 roll_off: 1.0              # Tukey roll-off (seconds)
 psd_duration: 1024         # seconds of off-source data for PSD estimation
 psd_gap: 8.0               # seconds between end of analysis segment and start of PSD segment
@@ -407,6 +409,8 @@ def main():
     sampling_frequency = cfg_get(cfg, "sampling_frequency", 4096.0)
     minimum_frequency  = cfg_get(cfg, "minimum_frequency",  20.0)
     reference_frequency= cfg_get(cfg, "reference_frequency",20.0)
+    # None → the package default (bilby_source.DEFAULT_START_TAPER_M, 300 M)
+    start_taper_M      = cfg_get(cfg, "start_taper_M",      None)
 
     # Prior bounds
     chirp_mass_min           = cfg_get(cfg, "chirp_mass_min",           20.0)
@@ -481,10 +485,15 @@ def main():
 
     from jax_nrsur7dq4_nn import NRSur7dq4NNModelGeometric
     from jax_nrsur7dq4_nn.pe import (
+        DEFAULT_START_TAPER_M,
         LazyDynSur,
         lal_nrsur7dq4_td_frequency_domain,
         nrsur7dq4_nn_frequency_domain,
     )
+
+    if start_taper_M is None:
+        start_taper_M = DEFAULT_START_TAPER_M
+    start_taper_M = float(start_taper_M)
 
     # Guard bilby_mcmc's Chain.plot against zero-range parameter chains.
     # np.histogram raises "Too many bins for data range" if a chain has not
@@ -515,6 +524,7 @@ def main():
                 sampling_frequency=sampling_frequency,
                 reference_frequency=reference_frequency,
                 lal_f_min=0.0,
+                start_taper_M=start_taper_M,
                 catch_waveform_errors=True,
             )
             src = lal_nrsur7dq4_td_frequency_domain
@@ -540,6 +550,7 @@ def main():
                 sampling_frequency=sampling_frequency,
                 reference_frequency=reference_frequency,
                 spin_remap_backend=backend,
+                start_taper_M=start_taper_M,
                 catch_waveform_errors=True,
             )
             if backend == "gwsurrogate":
@@ -781,6 +792,7 @@ def main():
                 npool=npool,
                 log_path=gpu_log_path,
                 timing=gpu_timing,
+                start_taper_M=start_taper_M,
             )
         )
     else:

@@ -259,6 +259,7 @@ def make_gpu_likelihood_pool(
     log_path: str | None = None,
     timeout_s: float = 600.0,
     timing: bool = False,
+    start_taper_M: float | None = None,
 ) -> tuple[Any, Any, Any, "GPULikelihoodProxy"]:
     """Spawn the GPU server and return a ready-to-pickle bilby proxy.
 
@@ -273,6 +274,10 @@ def make_gpu_likelihood_pool(
         Must match the ``npool`` / ``queue_size`` passed to
         ``bilby.run_sampler``. One Pipe pair is created per worker slot
         (plus one for the main-process timing call).
+    start_taper_M : float, optional
+        Start-taper length [M] of the waveform; ``None`` uses the bilby
+        sources' default, ``bilby_source.DEFAULT_START_TAPER_M`` (300 M unless
+        changed with ``set_conditioning_defaults``).
 
     Returns
     -------
@@ -291,7 +296,11 @@ def make_gpu_likelihood_pool(
 
     from jax_nrsur7dq4_nn.pe.bilby_likelihood import JAXGravitationalWaveTransient
     from jax_nrsur7dq4_nn.model import NRSur7dq4NNModelGeometric
+    from jax_nrsur7dq4_nn.pe import bilby_source
     from jax_nrsur7dq4_nn.pe.gpu_likelihood_server import start_gpu_server
+
+    if start_taper_M is None:
+        start_taper_M = bilby_source.DEFAULT_START_TAPER_M
 
     # Build the likelihood locally to get noise_log_l for the proxy.
     geo = NRSur7dq4NNModelGeometric()
@@ -302,6 +311,7 @@ def make_gpu_likelihood_pool(
         geometric_model=geo,
         reference_frequency=reference_frequency,
         spin_remap_backend=spin_remap_backend,
+        start_taper_M=start_taper_M,
     )
     noise_log_l = float(local_lk.noise_log_l)
     del local_lk, geo  # release JAX state in the parent before spawn
@@ -324,6 +334,7 @@ def make_gpu_likelihood_pool(
         batch_window_s=batch_window_s,
         max_batch=max_batch,
         log_path=log_path,
+        start_taper_M=start_taper_M,
     )
 
     # Tiny Manager for the slot counter/lock — called once per worker, so

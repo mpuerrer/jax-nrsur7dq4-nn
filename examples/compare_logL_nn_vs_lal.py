@@ -44,6 +44,11 @@ from jax_nrsur7dq4_nn.pe.bilby_source import (
     _condition_td_to_fd_numpy, nrsur7dq4_nn_frequency_domain,
 )
 
+try:  # >= 0.2.2: the NN source switches on with a Planck start taper
+    from jax_nrsur7dq4_nn.pe.bilby_source import DEFAULT_START_TAPER_M, planck_start_taper
+except ImportError:  # <= 0.2.1: hard switch-on at -4300 M
+    planck_start_taper = None
+
 
 def lal_source(frequency_array, mass_1, mass_2, luminosity_distance, a_1, tilt_1, phi_12,
                a_2, tilt_2, phi_jl, theta_jn, phase, **kw):
@@ -51,7 +56,9 @@ def lal_source(frequency_array, mass_1, mass_2, luminosity_distance, a_1, tilt_1
 
     Defined here rather than imported so that runs against older checkouts use
     the same reference (their library version re-aligned LAL on the observer's
-    peak, a parameter-dependent time shift).
+    peak, a parameter-dependent time shift). With a checkout that has the start
+    taper, LAL gets the same taper as the NN source and is placed on the grid
+    exactly (the default of ``_condition_td_to_fd_numpy`` there).
     """
     import lal
     import lalsimulation as lalsim
@@ -66,7 +73,12 @@ def lal_source(frequency_array, mass_1, mass_2, luminosity_distance, a_1, tilt_1
         iota, phase, 0.0, 0.0, 0.0, dt, 0.0, kw["reference_frequency"], lal.CreateDict(),
         lalsim.GetApproximantFromString("NRSur7dq4"))
     t = float(hp.epoch) + np.arange(hp.data.length) * dt
-    return _condition_td_to_fd_numpy(t, hp.data.data, hc.data.data, frequency_array,
+    hp, hc = hp.data.data, hc.data.data
+    if planck_start_taper is not None:
+        w = planck_start_taper(t / ((mass_1 + mass_2) * lal.MTSUN_SI),
+                               kw.get("start_taper_M", DEFAULT_START_TAPER_M))
+        hp, hc = hp * w, hc * w
+    return _condition_td_to_fd_numpy(t, hp, hc, frequency_array,
                                      duration=kw["duration"],
                                      sampling_frequency=kw["sampling_frequency"])
 

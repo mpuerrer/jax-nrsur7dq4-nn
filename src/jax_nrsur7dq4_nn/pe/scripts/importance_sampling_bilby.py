@@ -56,12 +56,14 @@ import bilby
 
 from jax_nrsur7dq4_nn import NRSur7dq4NNModelGeometric
 from jax_nrsur7dq4_nn.pe import (
+    DEFAULT_START_TAPER_M,
     JAXGravitationalWaveTransient,
     nrsur7dq4_nn_frequency_domain,
 )
 
 
-def reconstruct_interferometers(result, geo_model, reference_frequency=20.0):
+def reconstruct_interferometers(result, geo_model, reference_frequency=20.0,
+                                start_taper_M=DEFAULT_START_TAPER_M):
     """Reconstruct bilby InterferometerList from a result's metadata.
 
     The bilby result stores likelihood metadata (duration, sampling_frequency,
@@ -90,6 +92,7 @@ def reconstruct_interferometers(result, geo_model, reference_frequency=20.0):
             duration=duration,
             sampling_frequency=sampling_frequency,
             reference_frequency=reference_frequency,
+            start_taper_M=start_taper_M,
         ),
     )
 
@@ -151,6 +154,11 @@ def main():
     parser.add_argument("--label", default="reweighted", help="Output label")
     parser.add_argument("--reference-frequency", type=float, default=20.0, help="Reference frequency [Hz]")
     parser.add_argument("--tukey-alpha", type=float, default=0.1, help="Tukey window parameter")
+    parser.add_argument("--start-taper-M", type=float, default=None,
+        help="Length [M] of the waveform's Planck start taper. Default: the "
+        "result's waveform_arguments['start_taper_M'] if recorded, else the "
+        f"package default ({DEFAULT_START_TAPER_M:g} M).",
+    )
     parser.add_argument("--chunk-size", type=int, default=None, help="Batch chunk size (for GPU memory)")
     parser.add_argument("--use-nested-samples", action="store_true",
         help="Use weighted nested samples instead of equal-weight posterior (more samples)",
@@ -195,6 +203,18 @@ def main():
 
     geo_model = NRSur7dq4NNModelGeometric()
 
+    # Start taper: must match the run's, or the weights pick up the difference.
+    wf_args_run = (result.meta_data.get("likelihood", {}) or {}).get(
+        "waveform_arguments", {}) or {}
+    if args.start_taper_M is not None:
+        start_taper_M = args.start_taper_M
+    else:
+        start_taper_M = float(wf_args_run.get("start_taper_M", DEFAULT_START_TAPER_M))
+        if "start_taper_M" not in wf_args_run:
+            print(f"  start_taper_M not recorded in the result; using the default "
+                  f"{start_taper_M:g} M (runs with jax-nrsur7dq4-nn <= 0.2.1 had none)")
+    print(f"  Start taper: {start_taper_M:g} M")
+
     if args.ifo_pickle is not None:
         print(f"Loading interferometers from {args.ifo_pickle}")
         ifos = bilby.gw.detector.InterferometerList.from_pickle(args.ifo_pickle)
@@ -202,6 +222,7 @@ def main():
         print("Reconstructing interferometers from injection parameters...")
         ifos = reconstruct_interferometers(
             result, geo_model, reference_frequency=args.reference_frequency,
+            start_taper_M=start_taper_M,
         )
     else:
         raise ValueError(
@@ -253,6 +274,7 @@ def main():
         geometric_model=geo_model,
         tukey_alpha=args.tukey_alpha,
         spin_remap_backend=spin_remap_backend,
+        start_taper_M=start_taper_M,
     )
 
     print(f"  Noise log-likelihood: {jax_like.noise_log_l:.4f}")
