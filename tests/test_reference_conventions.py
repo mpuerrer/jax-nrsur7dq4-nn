@@ -285,7 +285,7 @@ class TestLalTdSource:
     def test_matches_gwsurrogate_on_same_conditioning(self, gws_sur):
         pytest.importorskip("lalsimulation")
         from jax_nrsur7dq4_nn.pe.bilby_source import (
-            _condition_td_to_fd_numpy, lal_nrsur7dq4_td_frequency_domain,
+            _condition_td_to_fd_numpy, lal_nrsur7dq4_td_frequency_domain, planck_start_taper,
         )
 
         p = dict(mass_1=42.0, mass_2=33.0, luminosity_distance=400.0, a_1=0.35, tilt_1=0.8,
@@ -310,6 +310,8 @@ class TestLalTdSource:
                           M=p["mass_1"] + p["mass_2"], dist_mpc=400.0, f_low=0, f_ref=20.0,
                           dt=1.0 / kw["sampling_frequency"], inclination=iota,
                           phi_ref=p["phase"], units="mks")
+        # the LAL source's start taper, on the same t / M
+        h = h * planck_start_taper(t / ((p["mass_1"] + p["mass_2"]) * MTSUN_SI))
         gws_fd = _condition_td_to_fd_numpy(t, h.real, -h.imag, freqs, duration=kw["duration"],
                                            sampling_frequency=kw["sampling_frequency"])
         band = (freqs > 20) & (freqs < 1000)

@@ -29,6 +29,8 @@ import traceback
 from dataclasses import dataclass
 from typing import Any
 
+from jax_nrsur7dq4_nn.pe.bilby_source import DEFAULT_START_TAPER_M
+
 
 # Sentinel sent on the request queue to terminate the server.
 _POISON = None
@@ -79,6 +81,7 @@ def _server_loop(
     batch_window_s: float,
     max_batch: int,
     log_path: str | None,
+    start_taper_M: float = DEFAULT_START_TAPER_M,
 ):
     """Run inside the spawned GPU server process.
 
@@ -121,6 +124,7 @@ def _server_loop(
             sampling_frequency=sampling_frequency,
             reference_frequency=reference_frequency,
             spin_remap_backend=spin_remap_backend,
+            start_taper_M=start_taper_M,
         )
         # chunk_size=None: a fresh JIT trace per batch size we encounter.
         # The server pads each batch up to ``max_batch`` so only one trace is
@@ -246,6 +250,7 @@ def start_gpu_server(
     max_batch: int = 64,
     log_path: str | None = None,
     mp_context: multiprocessing.context.BaseContext | None = None,
+    start_taper_M: float = DEFAULT_START_TAPER_M,
 ) -> multiprocessing.Process:
     """Spawn the GPU server process.
 
@@ -270,6 +275,9 @@ def start_gpu_server(
         Redirect server log to this file.  Defaults to stderr.
     mp_context : multiprocessing context, optional
         Defaults to ``"spawn"`` for a clean GPU process.
+    start_taper_M : float
+        Start-taper length [M] of the waveform; must match the
+        ``start_taper_M`` waveform argument of the bilby source (default 300 M).
 
     Returns
     -------
@@ -299,6 +307,7 @@ def start_gpu_server(
             batch_window_s=batch_window_s,
             max_batch=max_batch,
             log_path=log_path,
+            start_taper_M=start_taper_M,
         ),
         daemon=False,
         name="jax-nrsur7dq4-nn-gpu-server",

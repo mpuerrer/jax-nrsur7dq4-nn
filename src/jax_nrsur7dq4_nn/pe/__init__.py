@@ -18,6 +18,8 @@ nrsur7dq4_nn_frequency_domain, lal_nrsur7dq4_td_frequency_domain
     Frequency-domain waveform sources for bilby.
 build_td_grid, set_process_dyn_sur, init_process_gwsurrogate, LazyDynSur
     Time-domain grid / gwsurrogate process helpers.
+planck_start_taper, DEFAULT_START_TAPER_M
+    The start-of-waveform taper shared by the NN and LAL sources.
 find_input_spins_gwsur, forward_remap_t0_to_fref_gwsur_batch
     gwsurrogate ODE-exact spin-convention remapping.
 """
@@ -25,11 +27,13 @@ find_input_spins_gwsur, forward_remap_t0_to_fref_gwsur_batch
 try:
     from jax_nrsur7dq4_nn.pe.bilby_likelihood import JAXGravitationalWaveTransient
     from jax_nrsur7dq4_nn.pe.bilby_source import (
+        DEFAULT_START_TAPER_M,
         LazyDynSur,
         build_td_grid,
         init_process_gwsurrogate,
         lal_nrsur7dq4_td_frequency_domain,
         nrsur7dq4_nn_frequency_domain,
+        planck_start_taper,
         set_process_dyn_sur,
     )
     from jax_nrsur7dq4_nn.pe.spin_remap_gwsur import (
@@ -48,6 +52,8 @@ __all__ = [
     "nrsur7dq4_nn_frequency_domain",
     "lal_nrsur7dq4_td_frequency_domain",
     "build_td_grid",
+    "planck_start_taper",
+    "DEFAULT_START_TAPER_M",
     "set_process_dyn_sur",
     "init_process_gwsurrogate",
     "LazyDynSur",
