@@ -329,8 +329,8 @@ def _network_mismatch(f, a, b, f_min=20.0, f_max=2048.0):
     return 1.0 - (-res.fun) / np.sqrt(na * nb)
 
 
-# Precessing draws from the paper's prior (M in [60, 120] Msun, q in [1, 4],
-# |chi| <= 0.8 isotropic), spins at f_ref = 20 Hz.
+# Precessing draws from M in [60, 120] Msun, q in [1, 4], |chi| <= 0.8
+# isotropic, spins at f_ref = 20 Hz.
 NN_LAL_DRAWS = [
     dict(mass_1=63.257, mass_2=34.961, a_1=0.033, a_2=0.013, tilt_1=0.894, tilt_2=0.6,
          phi_12=3.812, phi_jl=4.584, theta_jn=1.483, phase=5.875),

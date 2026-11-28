@@ -200,9 +200,9 @@ and FFT it. They share two details that matter at the 1e-5 mismatch level:
   interpolated linearly, an error of order (2π f Δt)², a few per cent near
   merger at 2048 Hz (`td_placement="linear"` restores it).
 
-With both, the NN-vs-LAL network mismatch (optimised over time and phase, over
-the paper's prior) is a median ~2e-6, down from 5.7e-6, and no longer depends
-on the taper length, sampling rate or maximum frequency.
+With both, the NN-vs-LAL network mismatch (optimised over time and phase, for
+M ∈ [60, 120] M⊙, q ∈ [1, 4], |χ| ≤ 0.8) is a median ~2e-6, down from 5.7e-6, and
+no longer depends on the taper length, sampling rate or maximum frequency.
 
 **Absolute log-likelihoods and evidences differ from v0.2.1** (by up to
 ~0.5 nat at GW150914-like settings), so do not compare absolute ln L or ln Z

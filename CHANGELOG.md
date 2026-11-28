@@ -36,9 +36,9 @@
   v0.2.1 adapters to add a start taper or exact placement should set these
   defaults instead: patching on top of this version would taper twice.
 - **Effect.** The NN-vs-LAL NRSur7dq4 network mismatch (optimised over time and
-  phase, over the paper's prior) drops from a median 5.7e-6 to ~2e-6 and no
-  longer depends on the taper length (300/600 M), sampling rate (2048/4096 Hz)
-  or maximum frequency (1024/2048 Hz).
+  phase, for M ∈ [60, 120] M⊙, q ∈ [1, 4], |χ| ≤ 0.8) drops from a median 5.7e-6
+  to ~2e-6 and no longer depends on the taper length (300/600 M), sampling rate
+  (2048/4096 Hz) or maximum frequency (1024/2048 Hz).
 - **Absolute log-likelihoods and evidences shift** relative to v0.2.1. At
   GW150914-like settings (2048 Hz) the placement moves the LAL source's ln Z by
   about −0.28 nat and the start taper moves absolute ln Z by about 0.45 nat, so

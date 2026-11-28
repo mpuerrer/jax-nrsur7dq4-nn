@@ -732,9 +732,8 @@ def _condition_td_to_fd_numpy(
                 "placement='exact' needs the input sampled uniformly at the analysis "
                 f"rate (dt = {dt:g} s); resample it first or use placement='linear'."
             )
-        # Grid index at or below each sample (as the v0.2.1-era referee-check
-        # conditioning did, so untapered results agree); the 1e-9 keeps an
-        # on-grid series on its own indices despite rounding in t_raw.
+        # Grid index at or below each sample; the 1e-9 keeps an on-grid series
+        # on its own indices despite rounding in t_raw.
         s = (t_raw[0] - t_start) / dt
         m = int(np.floor(s + 1e-9))
         delay = (s - m) * dt     # raw sample k sits at t_phys[m + k] + delay, 0 <= delay < dt
